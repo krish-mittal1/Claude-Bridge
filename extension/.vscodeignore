@@ -1,0 +1,16 @@
+# Files excluded from the .vsix package
+src/**
+**/*.ts
+!out/**
+tsconfig.json
+esbuild.js
+.eslintrc*
+.prettierrc*
+jest.config.*
+__mocks__/**
+**/__tests__/**
+**/*.test.ts
+**/*.test.js
+node_modules/**
+.vscode/**
+*.map

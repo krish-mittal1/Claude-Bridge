@@ -1,0 +1,68 @@
+{
+  "name": "claude-bridge-agent",
+  "displayName": "Claude Bridge Agent",
+  "description": "Ollama orchestrator + Claude browser proxy coding assistant",
+  "version": "0.1.0",
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Other"],
+  "activationEvents": ["onCommand:claudeBridge.openChat"],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      { "command": "claudeBridge.openChat", "title": "Claude Bridge: Open Chat" },
+      { "command": "claudeBridge.addClaudeAccount", "title": "Claude Bridge: Add Claude Account" }
+    ],
+    "configuration": {
+      "title": "Claude Bridge",
+      "properties": {
+        "claudeBridge.ollamaUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:11434",
+          "description": "Ollama API base URL"
+        },
+        "claudeBridge.ollamaModel": {
+          "type": "string",
+          "default": "llama3.2",
+          "description": "Default Ollama model"
+        },
+        "claudeBridge.claudeProxyUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:8010",
+          "description": "Claude browser proxy base URL (use 127.0.0.1, not localhost)"
+        },
+        "claudeBridge.claudeProfiles": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": ["default"],
+          "description": "Claude cookie profile IDs for rate-limit rotation"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile":     "node esbuild.js",
+    "watch":       "node esbuild.js --watch",
+    "compile:tsc": "tsc -p . --noEmit",
+    "test":        "jest",
+    "package":     "npm run compile -- --minify && vsce package --no-dependencies",
+    "lint":        "tsc -p . --noEmit"
+  },
+  "devDependencies": {
+    "@types/node":   "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "@types/jest":   "^29.5.0",
+    "@vscode/vsce":  "^3.0.0",
+    "esbuild":       "^0.24.0",
+    "jest":          "^29.7.0",
+    "ts-jest":       "^29.2.0",
+    "typescript":    "^5.3.0"
+  },
+  "jest": {
+    "preset": "ts-jest",
+    "testEnvironment": "node",
+    "testMatch": ["**/*.test.ts"],
+    "moduleNameMapper": {
+      "^vscode$": "<rootDir>/__mocks__/vscode.ts"
+    }
+  }
+}
