@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+venv311/
+
+# Env & secrets
+.env
+.env.local
+*.pem
+
+# Claude sessions / profiles (cookies)
+claude_session.json
+profiles/*/
+!profiles/.gitkeep
+debug_dom.json
+
+# Playwright / browsers
+playwright-report/
+test-results/
+
+# Node / VS Code extension
+extension/node_modules/
+extension/out/
+extension/*.vsix
+extension/.vscode-test/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+*.swp
