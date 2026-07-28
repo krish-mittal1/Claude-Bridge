@@ -17,23 +17,27 @@ From the **repo root** (parent of `extension/`):
 
 1. Open the folder in VS Code / Cursor
 2. Press **F5** (uses `.vscode/launch.json` → *Run Extension*)
-3. In the new window: Command Palette → **Claude Bridge: Open Chat**
-
-Or open only `extension/` and launch with `"--extensionDevelopmentPath=${workspaceFolder}"`.
+3. In the new window: open the **Claude Bridge** activity bar icon → **Chat**, or Command Palette → **Claude Bridge: Open Chat**
 
 ## Commands
 
 | Command | What it does |
 |---------|----------------|
-| Claude Bridge: Open Chat | Side panel agent chat |
+| Claude Bridge: Open Chat | Focus sidebar chat |
+| Claude Bridge: Start Proxy (terminal) | Runs `app.py` in a new terminal |
 | Claude Bridge: Add Claude Account | `POST /profiles/{id}/init` + save profile id in settings |
 
 ## Chat slash commands
 
 - `/model <name>` — switch Ollama model mid-thread
-- `/status` — Claude proxy health
-- `/reset` — clear Ollama conversation
+- `/profile <id>` — set active Claude cookie profile
+- `/status` — proxy + Ollama health
+- `/reset` — clear agent memory and chat history
 - `/stop` — halt agent loop after current step
+
+Chat history is restored across sessions. Header shows profile dropdown, proxy/Ollama health, context gauge, **MD** export, and **Term** capture. Quick-action chips are under the input (`claudeBridge.quickActions`). Explorer: right-click a file → **Ask Claude Bridge about this**.
+
+On activate, proxy auto-starts if down (`claudeBridge.autoStartProxy` + set `claudeBridge.proxyRepoPath` when using other folders).
 
 ## Settings (`claudeBridge.*`)
 
@@ -43,6 +47,8 @@ Or open only `extension/` and launch with `"--extensionDevelopmentPath=${workspa
 | `ollamaModel` | `llama3.2` |
 | `claudeProxyUrl` | `http://127.0.0.1:8010` |
 | `claudeProfiles` | `["default"]` — rotated on HTTP 429 |
+| `activeClaudeProfile` | `default` — used first; also switch in chat header |
+| `proxyPythonPath` | `venv311/Scripts/python.exe` — for Start Proxy command |
 
 ## Agent protocol
 
