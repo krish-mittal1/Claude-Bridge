@@ -85,6 +85,7 @@ export async function* claudeStream(
   };
   const decoder = new TextDecoder();
   let buffer = "";
+  let full = "";
 
   try {
     while (true) {
@@ -96,13 +97,24 @@ export async function* claudeStream(
       for (const line of lines) {
         if (!line.startsWith("data: ")) continue;
         const data = line.slice(6).trim();
-        if (data === "[DONE]") return;
+        if (data === "[DONE]") {
+          if (
+            full.toLowerCase().includes("session expired") ||
+            full.toLowerCase().includes("re-initializing claude")
+          ) {
+            throw Object.assign(new Error(full), { status: 503, code: "session_expired" });
+          }
+          return;
+        }
         try {
           const chunk = JSON.parse(data) as {
             choices?: { delta?: { content?: string }; finish_reason?: string | null }[];
           };
           const delta = chunk.choices?.[0]?.delta?.content;
-          if (delta) yield delta;
+          if (delta) {
+            full += delta;
+            yield delta;
+          }
         } catch {
           // malformed SSE chunk — skip
         }
@@ -110,6 +122,12 @@ export async function* claudeStream(
     }
   } finally {
     reader.releaseLock();
+  }
+  if (
+    full.toLowerCase().includes("session expired") ||
+    full.toLowerCase().includes("re-initializing claude")
+  ) {
+    throw Object.assign(new Error(full), { status: 503, code: "session_expired" });
   }
 }
 

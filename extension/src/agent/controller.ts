@@ -41,7 +41,8 @@ export type UiMessage =
       notes?: string;
       diffs: { path: string; diff: string }[];
     }
-  | { type: "contextUsage"; used: number; budget: number };
+  | { type: "contextUsage"; used: number; budget: number }
+  | { type: "sessionExpired"; profileId: string };
 
 export class AgentController {
   private ollamaHistory: { role: string; content: string }[] = [];
@@ -307,25 +308,51 @@ export class AgentController {
 
     for (let i = 0; i < ordered.length; i++) {
       const profileId = ordered[(start + i) % ordered.length];
-      this.post({ type: "status", text: `Calling Claude (profile: ${profileId})…` });
-      try {
-        let full = "";
-        for await (const delta of claudeStream(prompt, profileId)) {
-          if (this._stopRequested) break;
-          this.post({ type: "stream", delta });
-          full += delta;
+      let sessionRetries = 0;
+
+      while (true) {
+        if (this._stopRequested) throw new Error("Stopped by user");
+        this.post({ type: "status", text: `Calling Claude (profile: ${profileId})…` });
+        try {
+          let full = "";
+          for await (const delta of claudeStream(prompt, profileId)) {
+            if (this._stopRequested) break;
+            this.post({ type: "stream", delta });
+            full += delta;
+          }
+          if (isSessionExpiredText(full)) {
+            throw Object.assign(new Error(full || "Claude session expired"), {
+              status: 503,
+              code: "session_expired",
+            });
+          }
+          this.post({ type: "streamEnd" });
+          this.profileIndex = (start + i + 1) % ordered.length;
+          return full;
+        } catch (e: unknown) {
+          const status = (e as { status?: number }).status;
+          const code = (e as { code?: string }).code;
+          const msg = e instanceof Error ? e.message : String(e);
+          if (status === 429) {
+            this.post({ type: "status", text: `Rate limited on ${profileId}, switching…` });
+            break; // next profile
+          }
+          if (
+            (status === 503 || code === "session_expired" || isSessionExpiredText(msg)) &&
+            sessionRetries < 1
+          ) {
+            sessionRetries += 1;
+            this.post({ type: "streamEnd" });
+            this.post({ type: "sessionExpired", profileId });
+            this.post({
+              type: "status",
+              text: `Claude session expired on ${profileId} — recovering, then retrying…`,
+            });
+            await sleep(6000);
+            continue;
+          }
+          throw e;
         }
-        // Close the Claude preview so the next Ollama answer starts a fresh bubble.
-        this.post({ type: "streamEnd" });
-        this.profileIndex = (start + i + 1) % ordered.length;
-        return full;
-      } catch (e: unknown) {
-        const status = (e as { status?: number }).status;
-        if (status === 429) {
-          this.post({ type: "status", text: `Rate limited on ${profileId}, switching…` });
-          continue;
-        }
-        throw e;
       }
     }
     throw new Error("All Claude profiles rate-limited or unavailable");
@@ -603,4 +630,17 @@ function unifiedDiff(file: string, oldText: string, newText: string): string {
   }
   if (lines.length === 2) lines.push("@@ (no line changes detected) @@");
   return lines.slice(0, 400).join("\n");
+}
+
+function isSessionExpiredText(text: string): boolean {
+  const t = text.toLowerCase();
+  return (
+    t.includes("session expired") ||
+    t.includes("re-initializing claude") ||
+    t.includes("chat input not found")
+  );
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
 }

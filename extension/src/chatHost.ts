@@ -164,6 +164,16 @@ export class ChatHost {
       this.webview.postMessage({ type: "contextUsage", used: msg.used, budget: msg.budget });
       return;
     }
+    if (msg.type === "sessionExpired") {
+      this.webview.postMessage({
+        type: "status",
+        text: `Claude session expired (${msg.profileId}) — log in in Playwright if prompted.`,
+      });
+      void vscode.window.showWarningMessage(
+        `Claude session expired on profile "${msg.profileId}". Log in in the Playwright window if needed — auto-retrying shortly.`
+      );
+      return;
+    }
     if (msg.type === "assistant") {
       await appendHistory(this.context, { role: "assistant", text: msg.text });
       this.webview.postMessage({ type: "assistant", text: msg.text });
