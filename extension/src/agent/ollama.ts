@@ -123,6 +123,6 @@ export function getOllamaConfig(): { baseUrl: string; model: string } {
   const cfg = vscode.workspace.getConfiguration("claudeBridge");
   return {
     baseUrl: cfg.get<string>("ollamaUrl", "http://127.0.0.1:11434"),
-    model: cfg.get<string>("ollamaModel", "llama3.2"),
+    model: cfg.get<string>("ollamaModel", "qwen2.5-coder:7b"),
   };
 }

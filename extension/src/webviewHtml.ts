@@ -458,7 +458,7 @@ export function getWebviewHtml(): string {
     <div id="header">
       <div class="logo"></div>
       <span class="title">Claude Bridge</span>
-      <span class="model-badge" id="model-badge">llama3.2</span>
+      <span class="model-badge" id="model-badge">qwen2.5-coder:7b</span>
       <select id="profile-select" title="Claude account profile"></select>
       <span class="health-pill bad" id="health-proxy" title="Claude proxy">proxy</span>
       <span class="health-pill bad" id="health-ollama" title="Ollama">ollama</span>

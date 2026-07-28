@@ -23,7 +23,7 @@ export class ChatHost {
     this.controller = new AgentController((msg) => this.onUiMessage(msg));
 
     const cfg = vscode.workspace.getConfiguration("claudeBridge");
-    const model = cfg.get<string>("ollamaModel", "llama3.2");
+    const model = cfg.get<string>("ollamaModel", "qwen2.5-coder:7b");
     const profiles = await this.resolveProfiles();
     const activeProfile = cfg.get<string>("activeClaudeProfile", profiles[0] || "default");
     const health = await checkHealth();
@@ -254,7 +254,7 @@ export async function runOnboarding(context: vscode.ExtensionContext): Promise<v
   if (done) return;
 
   const pick = await vscode.window.showInformationMessage(
-    "Claude Bridge: start Ollama (ollama serve), then start the Claude proxy. Open the sidebar Chat view to begin.",
+    "Claude Bridge: need Ollama (qwen2.5-coder:7b) + the Claude proxy. First-time install? Run Setup.bat in the Proxy bridge folder.",
     "Start proxy terminal",
     "Open chat",
     "Later"

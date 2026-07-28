@@ -2,7 +2,7 @@
   "name": "claude-bridge-agent",
   "displayName": "Claude Bridge Agent",
   "description": "Ollama orchestrator + Claude browser proxy coding assistant",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "engines": { "vscode": "^1.85.0" },
   "categories": ["Other"],
   "activationEvents": ["onStartupFinished"],
@@ -29,6 +29,7 @@
     "commands": [
       { "command": "claudeBridge.openChat", "title": "Claude Bridge: Open Chat" },
       { "command": "claudeBridge.startProxy", "title": "Claude Bridge: Start Proxy (terminal)" },
+      { "command": "claudeBridge.runSetup", "title": "Claude Bridge: Run One-Click Setup" },
       { "command": "claudeBridge.addClaudeAccount", "title": "Claude Bridge: Add Claude Account" },
       { "command": "claudeBridge.sendToChat", "title": "Claude Bridge: Send Selection to Chat" },
       { "command": "claudeBridge.askAboutFile", "title": "Ask Claude Bridge about this" },
@@ -68,8 +69,8 @@
         },
         "claudeBridge.ollamaModel": {
           "type": "string",
-          "default": "llama3.2",
-          "description": "Default Ollama model"
+          "default": "qwen2.5-coder:7b",
+          "description": "Default Ollama model (qwen2.5-coder:7b recommended for JSON agent steps)"
         },
         "claudeBridge.claudeProxyUrl": {
           "type": "string",
