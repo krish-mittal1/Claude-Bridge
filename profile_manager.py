@@ -1,4 +1,4 @@
-"""Multi-profile Claude browser sessions with per-profile locks."""
+"""Multi-profile Claude browser sessions — one browser per profile."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import asyncio
 import re
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, Optional
+from typing import AsyncIterator, Dict
 
 from claude_web import ClaudeWeb
 from config import Config
@@ -51,81 +51,80 @@ def list_profile_ids() -> list[str]:
 
 class ProfileManager:
     """
-    One Playwright browser; switches cookie profile on demand.
-    Per-profile locks serialize requests; a global lock serializes profile switches.
+    One Playwright browser per profile — no switching, no cookie clears.
+    Per-profile locks serialize requests to the same profile without
+    blocking requests to other profiles.
     """
 
     def __init__(self) -> None:
         self._sessions: Dict[str, ClaudeWeb] = {}
         self._profile_locks: Dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
-        self._switch_lock = asyncio.Lock()
-        self._active_profile_id: Optional[str] = None
-        self._browser_started = False
 
     def _lock_for(self, profile_id: str) -> asyncio.Lock:
         return self._profile_locks[profile_id]
 
-    async def _ensure_browser(self) -> ClaudeWeb:
-        default_id = Config.DEFAULT_PROFILE_ID
-        if default_id not in self._sessions:
-            self._sessions[default_id] = ClaudeWeb(profile_id=default_id)
-        web = self._sessions[default_id]
-        if not self._browser_started:
-            await web.init(wait_for_login=False)
-            self._browser_started = True
-            asyncio.create_task(web.wait_until_ready())
-        return web
+    async def _get_or_create_session(self, profile_id: str) -> ClaudeWeb:
+        """Return the ClaudeWeb for this profile, launching its browser if needed."""
+        if profile_id in self._sessions:
+            return self._sessions[profile_id]
 
-    async def _activate_profile(self, profile_id: str) -> ClaudeWeb:
-        profile_id = sanitize_profile_id(profile_id)
         (profiles_root() / profile_id).mkdir(parents=True, exist_ok=True)
         migrate_legacy_session_if_needed()
 
-        async with self._switch_lock:
-            web = await self._ensure_browser()
-            if self._active_profile_id == profile_id:
-                return web
-
-            await web.switch_profile(profile_id)
-            self._active_profile_id = profile_id
-            return web
+        web = ClaudeWeb(
+            headless=Config.HEADLESS,
+            timeout=Config.TIMEOUT,
+            profile_id=profile_id,
+        )
+        try:
+            await web.init(wait_for_login=False)
+        except Exception:
+            # Don't cache a failed session — next call will retry.
+            raise
+        self._sessions[profile_id] = web
+        # Poll for login in the background — callers check is_ready themselves.
+        asyncio.create_task(web.wait_until_ready())
+        return web
 
     async def init_profile(self, profile_id: str, *, wait_for_login: bool = False) -> ClaudeWeb:
         profile_id = sanitize_profile_id(profile_id)
-        (profiles_root() / profile_id).mkdir(parents=True, exist_ok=True)
         async with self._lock_for(profile_id):
-            web = await self._activate_profile(profile_id)
+            web = await self._get_or_create_session(profile_id)
             if wait_for_login:
                 await web.wait_until_ready()
             return web
 
     async def get_ready(self, profile_id: str) -> bool:
+        """Check readiness without switching the browser or clearing cookies."""
         profile_id = sanitize_profile_id(profile_id)
         async with self._lock_for(profile_id):
-            web = await self._activate_profile(profile_id)
+            web = await self._get_or_create_session(profile_id)
             return web.is_ready
 
     async def send_message(self, profile_id: str, prompt: str) -> str:
         profile_id = sanitize_profile_id(profile_id)
+        # Acquire profile lock only long enough to resolve the session.
+        # ClaudeWeb._lock serializes actual browser interactions internally.
         async with self._lock_for(profile_id):
-            web = await self._activate_profile(profile_id)
-            return await web.send_message(prompt)
+            web = await self._get_or_create_session(profile_id)
+        return await web.send_message(prompt)
 
-    async def stream_message(self, profile_id: str, prompt: str):
+    async def stream_message(self, profile_id: str, prompt: str) -> AsyncIterator[str]:
         profile_id = sanitize_profile_id(profile_id)
+        # Acquire lock only to get/create the session, not for the entire stream.
+        # ClaudeWeb.send_message has its own internal _lock that serializes per-browser.
         async with self._lock_for(profile_id):
-            web = await self._activate_profile(profile_id)
-            async for chunk in web.stream_message(prompt):
-                yield chunk
+            web = await self._get_or_create_session(profile_id)
+        async for chunk in web.stream_message(prompt):
+            yield chunk
 
     async def reset(self, profile_id: str) -> None:
         profile_id = sanitize_profile_id(profile_id)
         async with self._lock_for(profile_id):
-            web = await self._activate_profile(profile_id)
-            await web.reset_conversation()
+            web = await self._get_or_create_session(profile_id)
+        await web.reset_conversation()
 
     async def close_all(self) -> None:
         for web in self._sessions.values():
             await web.close()
         self._sessions.clear()
-        self._browser_started = False
