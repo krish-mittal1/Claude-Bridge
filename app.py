@@ -298,6 +298,8 @@ async def chat_completion(
         if not prompt:
             return JSONResponse(status_code=400, content={"error": "No user message"})
 
+        # Ensure a browser session exists for this profile (health checks never launch).
+        await manager.init_profile(profile_id, wait_for_login=False)
         ready = await manager.get_ready(profile_id)
         if not ready:
             if Config.MOCK_FALLBACK:
@@ -324,6 +326,7 @@ async def chat_completion(
                 try:
                     async for delta in manager.stream_message(profile_id, prompt):
                         if delta.startswith("Error:") and not full:
+                            # Surface as error content; clients should treat Session expired specially
                             yield _sse_chunk({"content": delta}, model=model)
                             yield _sse_chunk({}, finish=True, model=model)
                             yield "data: [DONE]\n\n"
