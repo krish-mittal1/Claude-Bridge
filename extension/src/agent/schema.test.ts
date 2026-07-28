@@ -113,10 +113,13 @@ describe("parseAgentStep", () => {
     expect(() => parseAgentStep("No JSON here at all")).toThrow("No JSON object found");
   });
 
-  it("throws when step_type is missing", () => {
-    expect(() => parseAgentStep(JSON.stringify({ text: "hello" }))).toThrow(
-      "missing required field: step_type"
-    );
+  it("coerces JSON with text field when step_type is missing", () => {
+    const step = parseAgentStep(JSON.stringify({ text: "hello" })) as {
+      step_type: "answer";
+      text: string;
+    };
+    expect(step.step_type).toBe("answer");
+    expect(step.text).toBe("hello");
   });
 
   it("throws on unknown step_type", () => {
