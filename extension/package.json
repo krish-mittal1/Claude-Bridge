@@ -2,15 +2,61 @@
   "name": "claude-bridge-agent",
   "displayName": "Claude Bridge Agent",
   "description": "Ollama orchestrator + Claude browser proxy coding assistant",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "engines": { "vscode": "^1.85.0" },
   "categories": ["Other"],
-  "activationEvents": ["onCommand:claudeBridge.openChat"],
+  "activationEvents": ["onStartupFinished"],
   "main": "./out/extension.js",
   "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "claudeBridge",
+          "title": "Claude Bridge",
+          "icon": "$(comment-discussion)"
+        }
+      ]
+    },
+    "views": {
+      "claudeBridge": [
+        {
+          "type": "webview",
+          "id": "claudeBridge.chatView",
+          "name": "Chat"
+        }
+      ]
+    },
     "commands": [
       { "command": "claudeBridge.openChat", "title": "Claude Bridge: Open Chat" },
-      { "command": "claudeBridge.addClaudeAccount", "title": "Claude Bridge: Add Claude Account" }
+      { "command": "claudeBridge.startProxy", "title": "Claude Bridge: Start Proxy (terminal)" },
+      { "command": "claudeBridge.addClaudeAccount", "title": "Claude Bridge: Add Claude Account" },
+      { "command": "claudeBridge.sendToChat", "title": "Claude Bridge: Send Selection to Chat" },
+      { "command": "claudeBridge.askAboutFile", "title": "Ask Claude Bridge about this" },
+      { "command": "claudeBridge.captureTerminal", "title": "Claude Bridge: Capture Terminal Output" }
+    ],
+    "menus": {
+      "explorer/context": [
+        {
+          "command": "claudeBridge.askAboutFile",
+          "when": "resourceScheme == file",
+          "group": "navigation@90"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "claudeBridge.sendToChat",
+          "when": "editorHasSelection",
+          "group": "navigation@90"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "claudeBridge.sendToChat",
+        "key": "ctrl+shift+k",
+        "mac": "cmd+shift+k",
+        "when": "editorTextFocus"
+      }
     ],
     "configuration": {
       "title": "Claude Bridge",
@@ -35,6 +81,37 @@
           "items": { "type": "string" },
           "default": ["default"],
           "description": "Claude cookie profile IDs for rate-limit rotation"
+        },
+        "claudeBridge.activeClaudeProfile": {
+          "type": "string",
+          "default": "default",
+          "description": "Claude profile used first for requests (dropdown in chat)"
+        },
+        "claudeBridge.proxyPythonPath": {
+          "type": "string",
+          "default": "venv311/Scripts/python.exe",
+          "description": "Python executable relative to proxyRepoPath for Start Proxy"
+        },
+        "claudeBridge.proxyRepoPath": {
+          "type": "string",
+          "default": "",
+          "description": "Absolute path to the Proxy bridge repo (folder with app.py). Required when using Start Proxy / auto-start from another project."
+        },
+        "claudeBridge.autoStartProxy": {
+          "type": "boolean",
+          "default": true,
+          "description": "On activate, start the Claude proxy terminal if health check fails"
+        },
+        "claudeBridge.quickActions": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [
+            "Explain this file",
+            "Write tests",
+            "Fix TypeScript errors",
+            "Summarize changes"
+          ],
+          "description": "Preset prompt chips shown under the chat input"
         }
       }
     }
@@ -44,7 +121,7 @@
     "watch":       "node esbuild.js --watch",
     "compile:tsc": "tsc -p . --noEmit",
     "test":        "jest",
-    "package":     "npm run compile -- --minify && vsce package --no-dependencies",
+    "package":     "npm run compile -- --minify && vsce package --no-dependencies --allow-missing-repository --skip-license",
     "lint":        "tsc -p . --noEmit"
   },
   "devDependencies": {
