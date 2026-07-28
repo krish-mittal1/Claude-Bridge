@@ -13,7 +13,7 @@ export function resolveProxyRepoRoot(): string | undefined {
   const folders = vscode.workspace.workspaceFolders ?? [];
   for (const f of folders) {
     const candidate = f.uri.fsPath;
-    if (fs.existsSync(path.join(candidate, "app.py")) && fs.existsSync(path.join(candidate, "venv311"))) {
+    if (fs.existsSync(path.join(candidate, "app.py"))) {
       return candidate;
     }
   }
@@ -34,6 +34,30 @@ export async function startProxyTerminal(_context?: vscode.ExtensionContext): Pr
   const term = vscode.window.createTerminal({ name: "Claude Proxy", cwd: root });
   term.show();
   term.sendText(`& "${python}" app.py`);
+}
+
+/** Run scripts/setup_windows.ps1 in a terminal (venv, Playwright, Ollama model, VSIX). */
+export async function runOneClickSetup(): Promise<void> {
+  const root = resolveProxyRepoRoot();
+  if (!root) {
+    vscode.window.showErrorMessage(
+      "Set claudeBridge.proxyRepoPath to your Proxy bridge folder (contains Setup.bat / app.py)."
+    );
+    return;
+  }
+  const setupPs1 = path.join(root, "scripts", "setup_windows.ps1");
+  if (!fs.existsSync(setupPs1)) {
+    vscode.window.showErrorMessage(`Setup script not found: ${setupPs1}`);
+    return;
+  }
+  const term = vscode.window.createTerminal({ name: "Claude Bridge Setup", cwd: root });
+  term.show();
+  term.sendText(
+    `powershell -NoProfile -ExecutionPolicy Bypass -File "${setupPs1}"`
+  );
+  vscode.window.showInformationMessage(
+    "Running one-click setup in the terminal. Pulling qwen2.5-coder:7b may take several minutes."
+  );
 }
 
 /** If proxy is down and autoStartProxy is on, spawn it once per window session. */

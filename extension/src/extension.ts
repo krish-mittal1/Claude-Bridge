@@ -6,7 +6,7 @@ import {
   startProxyTerminal,
   addClaudeAccount,
 } from "./chatHost";
-import { maybeAutoStartProxy, captureActiveTerminalText } from "./proxyBoot";
+import { maybeAutoStartProxy, captureActiveTerminalText, runOneClickSetup } from "./proxyBoot";
 
 let chatProvider: ChatViewProvider | undefined;
 
@@ -40,6 +40,10 @@ export function activate(context: vscode.ExtensionContext): void {
 
   context.subscriptions.push(
     vscode.commands.registerCommand("claudeBridge.startProxy", () => startProxyTerminal(context))
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand("claudeBridge.runSetup", () => runOneClickSetup())
   );
 
   context.subscriptions.push(

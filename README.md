@@ -1,16 +1,22 @@
 # Claude Free Proxy + VS Code Bridge
 
-Local FastAPI proxy that drives free Claude.ai via Playwright, plus a VS Code extension that uses **Ollama** as the intermediate agent and Claude for hard coding (with multi-account cookie profiles).
+Local FastAPI proxy that drives free Claude.ai via Playwright, plus a VS Code extension that uses **Ollama** (`qwen2.5-coder:7b` by default) as the intermediate agent and Claude for hard coding (with multi-account cookie profiles).
 
-## Features
+## One-click setup (Windows)
 
-- OpenAI-compatible `POST /v1/chat/completions` (JSON + SSE)
-- Multi-profile cookies under `profiles/<id>/`
-- Rate-limit detection → HTTP **429** `claude_rate_limited`
-- Per-profile request locks
-- VS Code side-panel agent (Ollama + Claude rotation + approve-to-apply patches)
+1. Install [Python 3.11+](https://www.python.org/downloads/) (check **Add to PATH**), [Ollama](https://ollama.com), and optionally [Node.js](https://nodejs.org) (to build the extension).
+2. Double-click **`Setup.bat`** in this folder (or run `.\scripts\setup_windows.ps1`).
+3. When it finishes: start the proxy with `.\scripts\start_stack.ps1`, log in in Playwright, open the **Claude Bridge** sidebar in Cursor/VS Code.
 
-## Quick start (proxy)
+Options:
+
+```powershell
+.\scripts\setup_windows.ps1 -Start              # also launch the proxy
+.\scripts\setup_windows.ps1 -SkipExtension      # proxy + model only
+.\scripts\setup_windows.ps1 -SkipOllama         # skip model pull
+```
+
+## Quick start (proxy, manual)
 
 ```powershell
 .\venv311\Scripts\Activate.ps1
@@ -22,10 +28,17 @@ python app.py
 Log in in the Playwright window, then:
 
 ```powershell
-curl http://127.0.0.1:8010/health
+curl.exe http://127.0.0.1:8010/health
 python test_proxy.py
 python scripts\smoke_check.py
 python -m pytest tests/ -v
+```
+
+Ollama (default agent model):
+
+```powershell
+ollama pull qwen2.5-coder:7b
+ollama serve
 ```
 
 ## VS Code extension
@@ -39,6 +52,8 @@ cd extension
 npm install
 npm run compile
 ```
+
+After `Setup.bat` (or `npm run package`), install the `.vsix` if it was not auto-installed.
 
 ## Configuration (`.env`)
 

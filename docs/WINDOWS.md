@@ -1,5 +1,11 @@
 # Windows notes (Playwright / Claude proxy)
 
+## First-time install
+
+Double-click **`Setup.bat`** at the repo root (creates `venv311`, installs deps + Chromium, pulls `qwen2.5-coder:7b`, builds/installs the extension VSIX when Node is available).
+
+Then: `.\scripts\start_stack.ps1` → log in in Playwright → open Claude Bridge chat.
+
 ## Prefer IPv4
 
 Use `http://127.0.0.1:8010`, not `localhost`. On Windows, `localhost` often resolves to `::1`, and Docker Desktop frequently owns IPv6 `:8000` / related ports.
