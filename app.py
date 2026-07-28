@@ -172,8 +172,8 @@ async def lifespan(app: FastAPI):
         print(f"Server listening on http://127.0.0.1:{Config.PORT}")
         print("Log in in the Playwright Chromium window if needed.")
     except Exception as e:
-        print(f"Browser automation could not start: {e}")
-        manager = ProfileManager()
+        print(f"[warning] Browser could not launch at startup: {e}")
+        print("Proxy will still serve — a browser opens on the first request.")
     print("Keep this terminal running!")
     yield
     if manager:
