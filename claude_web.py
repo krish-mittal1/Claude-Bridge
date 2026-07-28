@@ -38,34 +38,13 @@ class ClaudeWeb:
         self.is_ready = False
         self.session_file = self.session_file_for(profile_id)
         self._lock = asyncio.Lock()
+        # Sticky chat URL so multi-turn request_claude stays in one Claude thread
+        self._thread_url: Optional[str] = None
 
     @staticmethod
     def session_file_for(profile_id: str) -> Path:
         safe = profile_id.strip() or Config.DEFAULT_PROFILE_ID
         return _profiles_dir() / safe / "claude_session.json"
-
-    async def switch_profile(self, profile_id: str) -> None:
-        """Load cookies for another profile into the current browser context."""
-        self.profile_id = profile_id
-        self.session_file = self.session_file_for(profile_id)
-        self.is_ready = False
-        if not self.context or not self.page:
-            return
-        try:
-            await self.context.clear_cookies()
-        except Exception:
-            pass
-        await self.load_session()
-        await self.page.goto(
-            "https://claude.ai/new",
-            wait_until="domcontentloaded",
-            timeout=60000,
-        )
-        await self._dismiss_overlays()
-        if await self._mark_ready_if_possible():
-            print(f"Profile {profile_id} is ready")
-        else:
-            asyncio.create_task(self.wait_until_ready())
 
     async def init(self, wait_for_login: bool = True) -> None:
         print("Starting browser...")
@@ -446,6 +425,22 @@ class ClaudeWeb:
     async def check_login_status(self) -> None:
         await self.wait_until_ready()
 
+    async def _recover_and_relogin(self) -> None:
+        """Navigate back to claude.ai and wait for login after session expiry."""
+        self.is_ready = False
+        print(f"[{self.profile_id}] Session expired — navigating back to claude.ai to re-login")
+        self._thread_url = None
+        try:
+            if self.page and await self._page_alive():
+                await self.page.goto(
+                    "https://claude.ai/new",
+                    wait_until="domcontentloaded",
+                    timeout=30000,
+                )
+            await self.wait_until_ready()
+        except Exception as exc:
+            print(f"[{self.profile_id}] Recovery failed: {exc}")
+
     async def _paste_message(self, chat_input: Locator, message: str) -> None:
         assert self.page is not None
         await chat_input.click(force=True)
@@ -567,10 +562,6 @@ class ClaudeWeb:
                 ):
                     return text
 
-                if text and not generating and stable_since is not None:
-                    if (time.monotonic() - stable_since) >= 0.8:
-                        return text
-
             await asyncio.sleep(Config.POLL_MS / 1000.0)
 
         if last_text:
@@ -590,10 +581,30 @@ class ClaudeWeb:
         async with self._lock:
             try:
                 print(f"\nSending: {message[:80]}...")
+                # Stay on the same Claude thread when we have one (multi-turn memory).
+                if (
+                    self._thread_url
+                    and self.page
+                    and await self._page_alive()
+                    and "/chat/" in self._thread_url
+                ):
+                    cur = self.page.url or ""
+                    if self._thread_url not in cur:
+                        try:
+                            await self.page.goto(
+                                self._thread_url,
+                                wait_until="domcontentloaded",
+                                timeout=30000,
+                            )
+                            await asyncio.sleep(0.8)
+                        except Exception as exc:
+                            print(f"[{self.profile_id}] Could not restore thread: {exc}")
+
                 chat_input = await self._find_chat_input(timeout_ms=15000)
                 if chat_input is None:
                     self.is_ready = False
-                    return "Error: Chat input not found — UI may have changed or session expired"
+                    asyncio.create_task(self._recover_and_relogin())
+                    return "Error: Session expired — re-initializing Claude. Try again in a moment."
 
                 previous_count = await self._response_count()
                 await self._paste_message(chat_input, message)
@@ -611,10 +622,17 @@ class ClaudeWeb:
                 print("Waiting for Claude response...")
                 # Stream deltas while waiting if a callback is provided
                 if on_delta:
-                    return await self._wait_for_response_streaming(
+                    text = await self._wait_for_response_streaming(
                         previous_count, on_delta
                     )
-                text = await self._wait_for_response(previous_count)
+                else:
+                    text = await self._wait_for_response(previous_count)
+                # Remember the chat URL for the next turn
+                try:
+                    if self.page and "/chat/" in (self.page.url or ""):
+                        self._thread_url = self.page.url
+                except Exception:
+                    pass
                 if is_rate_limited(text):
                     return f"Error: Rate limited: {text[:500]}"
                 return text
@@ -695,6 +713,7 @@ class ClaudeWeb:
         try:
             if not self.page:
                 return
+            self._thread_url = None
             await self.page.goto(
                 "https://claude.ai/new",
                 wait_until="domcontentloaded",
