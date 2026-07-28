@@ -49,6 +49,8 @@ npm run compile
 | `HEADLESS` | `False` | Keep false — Cloudflare often blocks headless |
 | `TIMEOUT` | `120` | Seconds waiting for Claude reply |
 | `LOGIN_TIMEOUT` | `300` | Manual login wait |
+| `STABLE_SECONDS` | `0.8` | Seconds of stable text before response is returned |
+| `POLL_MS` | `200` | Response polling interval in milliseconds |
 | `MOCK_FALLBACK` | `False` | Fake completions when Claude down |
 | `PROFILES_DIR` | `profiles` | Cookie profile root |
 | `DEFAULT_PROFILE_ID` | `default` | Default profile |

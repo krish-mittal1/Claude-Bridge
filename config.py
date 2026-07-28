@@ -19,8 +19,8 @@ class Config:
     # When true, return a fake completion if the browser is unavailable.
     # Default false so clients see real errors instead of silent mocks.
     MOCK_FALLBACK = os.getenv("MOCK_FALLBACK", "False").lower() == "true"
-    STABLE_SECONDS = float(os.getenv("STABLE_SECONDS", "2.0"))
-    POLL_MS = int(os.getenv("POLL_MS", "500"))
+    STABLE_SECONDS = float(os.getenv("STABLE_SECONDS", "0.8"))
+    POLL_MS = int(os.getenv("POLL_MS", "200"))
     PROFILES_DIR = os.getenv("PROFILES_DIR", "profiles")
     DEFAULT_PROFILE_ID = os.getenv("DEFAULT_PROFILE_ID", "default")
     DEBUG_RATE_LIMIT = os.getenv("DEBUG_RATE_LIMIT", "False").lower() == "true"
