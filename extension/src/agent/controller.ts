@@ -1,9 +1,15 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
-import { claudeCompletion } from "./claude";
-import { getOllamaConfig, ollamaChat } from "./ollama";
-import { AGENT_SYSTEM_PROMPT, AgentStep, parseAgentStep } from "./schema";
+import { getOllamaConfig, ollamaChatStream } from "./ollama";
+import {
+  AGENT_SYSTEM_PROMPT,
+  AgentStep,
+  CONTEXT_CHAR_BUDGET,
+  PatchChange,
+  parseAgentStep,
+} from "./schema";
+import { findSymbols, formatSymbolHits } from "../symbols";
 
 const SKIP_DIRS = new Set([
   "node_modules",
@@ -27,21 +33,82 @@ const SEARCHABLE_EXTS = new Set([
 
 export type UiMessage =
   | { type: "assistant"; text: string }
-  | { type: "status"; text: string };
+  | { type: "status"; text: string }
+  | { type: "stream"; delta: string }
+  | { type: "streamEnd" }
+  | {
+      type: "patchPreview";
+      notes?: string;
+      diffs: { path: string; diff: string }[];
+    }
+  | { type: "contextUsage"; used: number; budget: number };
 
 export class AgentController {
   private ollamaHistory: { role: string; content: string }[] = [];
   private profileIndex = 0;
   private activeModel: string;
   private _stopRequested = false;
+  private _patchWaiter: ((choice: "Apply" | "Cancel") => void) | undefined;
 
   constructor(private readonly post: (msg: UiMessage) => void) {
     this.activeModel = getOllamaConfig().model;
   }
 
+  /** Resolve an in-chat patch preview decision. */
+  resolvePatchDecision(choice: "Apply" | "Cancel"): void {
+    this._patchWaiter?.(choice);
+    this._patchWaiter = undefined;
+  }
+
+  historyUsage(): { used: number; budget: number } {
+    const used = this.ollamaHistory.reduce((s, m) => s + m.content.length, 0);
+    return { used, budget: CONTEXT_CHAR_BUDGET };
+  }
+
+  private emitContextUsage(): void {
+    this.post({ type: "contextUsage", ...this.historyUsage() });
+  }
+
   /** Request the agent loop to stop after the current step completes. */
   stop(): void {
     this._stopRequested = true;
+  }
+
+  resetAgentHistory(): void {
+    this.ollamaHistory = [];
+  }
+
+  /**
+   * Keep history within a char budget so small local models don't overflow their
+   * context window. Always preserves the system prompt (index 0).
+   * Drops oldest non-system messages first; always keeps at least 2 recent messages.
+   */
+  private pruneHistory(): void {
+    const CHAR_LIMIT = CONTEXT_CHAR_BUDGET;
+    const MSG_LIMIT = 20;
+    if (this.ollamaHistory.length <= 1) return;
+    const sys = this.ollamaHistory[0];
+    let tail = this.ollamaHistory.slice(1);
+    if (tail.length > MSG_LIMIT) tail = tail.slice(-MSG_LIMIT);
+    while (tail.length > 2) {
+      const chars = sys.content.length + tail.reduce((s, m) => s + m.content.length, 0);
+      if (chars <= CHAR_LIMIT) break;
+      tail = tail.slice(1);
+    }
+    this.ollamaHistory = [sys, ...tail];
+  }
+
+  private async streamAnswer(text: string): Promise<void> {
+    // Prefer real streamed presentation: emit as one stream then finalize.
+    // (Ollama JSON step already completed; this is the user-facing answer.)
+    const size = 24;
+    for (let i = 0; i < text.length; i += size) {
+      if (this._stopRequested) break;
+      this.post({ type: "stream", delta: text.slice(i, i + size) });
+      await new Promise((r) => setTimeout(r, 4));
+    }
+    this.post({ type: "streamEnd" });
+    this.post({ type: "assistant", text });
   }
 
   setModel(name: string): void {
@@ -55,6 +122,12 @@ export class AgentController {
       throw new Error("Open a workspace folder first");
     }
     return folder.uri.fsPath;
+  }
+
+  private workspaceLabel(): string {
+    const folder = vscode.workspace.workspaceFolders?.[0];
+    if (!folder) return "unknown workspace";
+    return `${folder.name} — ${folder.uri.fsPath}`;
   }
 
   private safePath(rel: string): string {
@@ -75,7 +148,10 @@ export class AgentController {
         continue;
       }
       const text = fs.readFileSync(full, "utf8");
-      chunks.push(`--- ${rel} ---\n${text.slice(0, 30000)}`);
+      const truncated = text.length > 30000;
+      chunks.push(
+        `--- ${rel} ---\n${text.slice(0, 30000)}${truncated ? "\n[... TRUNCATED — file continues beyond 30 000 chars ...]" : ""}`
+      );
     }
     return chunks.join("\n\n");
   }
@@ -140,7 +216,8 @@ export class AgentController {
         } else if (ent.isFile()) {
           const ext = path.extname(ent.name).toLowerCase();
           if (!SEARCHABLE_EXTS.has(ext)) continue;
-          if (globRe && !globRe.test(ent.name)) continue;
+          const relPath = path.relative(root, fullPath).replace(/\\/g, "/");
+          if (globRe && !globRe.test(ent.name) && !globRe.test(relPath)) continue;
           let content: string;
           try {
             content = fs.readFileSync(fullPath, "utf8");
@@ -168,41 +245,88 @@ export class AgentController {
     if (this.ollamaHistory.length === 0) {
       this.ollamaHistory.push({ role: "system", content: AGENT_SYSTEM_PROMPT });
     }
+    this.pruneHistory();
     const content = extra ? `${userText}\n\n${extra}` : userText;
     this.ollamaHistory.push({ role: "user", content });
+    this.emitContextUsage();
     let lastErr = "";
     for (let attempt = 0; attempt < 3; attempt++) {
-      const raw = await ollamaChat(baseUrl, this.activeModel, this.ollamaHistory);
+      if (this._stopRequested) throw new Error("Stopped by user");
+      let raw = "";
+      let lastStatus = 0;
+      try {
+        for await (const delta of ollamaChatStream(baseUrl, this.activeModel, this.ollamaHistory)) {
+          if (this._stopRequested) break;
+          raw += delta;
+          if (raw.length - lastStatus >= 240) {
+            lastStatus = raw.length;
+            this.post({
+              type: "status",
+              text: `Ollama generating… (${raw.length} chars)`,
+            });
+          }
+        }
+      } catch (e) {
+        lastErr = String(e);
+        continue;
+      }
       this.ollamaHistory.push({ role: "assistant", content: raw });
+      this.emitContextUsage();
       try {
         return parseAgentStep(raw);
       } catch (e) {
         lastErr = String(e);
         this.ollamaHistory.push({
           role: "user",
-          content: "Invalid JSON. Reply with ONE JSON object matching the schema. No markdown.",
+          content:
+            'Invalid. Reply with ONLY JSON like: {"step_type":"list_dir","dir":"."} or {"step_type":"answer","text":"..."} or {"step_type":"request_context","paths":["README.md"]}',
         });
       }
     }
-    throw new Error(`Ollama did not return valid agent JSON: ${lastErr}`);
+    this.post({
+      type: "status",
+      text: "Ollama ignored agent JSON — listing workspace root and continuing…",
+    });
+    return this.fallbackStep();
+  }
+
+  /** Last resort when the model won't follow schema — still make progress. */
+  private fallbackStep(): AgentStep {
+    return { step_type: "list_dir", dir: "." };
   }
 
   private async callClaudeWithRotation(prompt: string): Promise<string> {
-    const { profiles } = (await import("./claude")).getClaudeConfig();
-    const start = this.profileIndex % profiles.length;
-    for (let i = 0; i < profiles.length; i++) {
-      const profileId = profiles[(start + i) % profiles.length];
+    const cfg = vscode.workspace.getConfiguration("claudeBridge");
+    const active = cfg.get<string>("activeClaudeProfile", "default");
+    const { profiles, claudeStream } = await import("./claude").then((m) => ({
+      profiles: m.getClaudeConfig().profiles,
+      claudeStream: m.claudeStream,
+    }));
+    const ordered = [...new Set([active, ...profiles])];
+    const start = this.profileIndex % Math.max(ordered.length, 1);
+
+    for (let i = 0; i < ordered.length; i++) {
+      const profileId = ordered[(start + i) % ordered.length];
       this.post({ type: "status", text: `Calling Claude (profile: ${profileId})…` });
-      const result = await claudeCompletion(prompt, profileId);
-      if (result.ok) {
-        this.profileIndex = (start + i + 1) % profiles.length;
-        return result.content;
+      try {
+        let full = "";
+        for await (const delta of claudeStream(prompt, profileId)) {
+          if (this._stopRequested) break;
+          this.post({ type: "stream", delta });
+          full += delta;
+        }
+        // Close the Claude preview so the next Ollama answer starts a fresh bubble.
+        this.post({ type: "streamEnd" });
+        this.profileIndex = (start + i + 1) % ordered.length;
+        return full;
+      } catch (e: unknown) {
+        const status = (e as { status?: number }).status;
+        if (status === 429) {
+          this.post({ type: "status", text: `Rate limited on ${profileId}, switching…` });
+          continue;
+        }
+        throw e;
       }
-      if (result.status === 429) {
-        this.post({ type: "status", text: `Rate limited on ${profileId}, switching…` });
-        continue;
-      }
-      throw new Error(`Claude error ${result.status}: ${result.body}`);
     }
     throw new Error("All Claude profiles rate-limited or unavailable");
   }
@@ -279,14 +403,29 @@ export class AgentController {
       this.setModel(trimmed.slice(7).trim());
       return;
     }
+    if (trimmed.startsWith("/profile ")) {
+      const id = trimmed.slice(9).trim();
+      if (id) {
+        await vscode.workspace
+          .getConfiguration("claudeBridge")
+          .update("activeClaudeProfile", id, vscode.ConfigurationTarget.Global);
+        this.post({ type: "status", text: `Active Claude profile: ${id}` });
+      }
+      return;
+    }
     if (trimmed === "/status") {
-      const health = await import("./claude").then((m) => m.proxyHealth());
-      this.post({ type: "assistant", text: `Proxy health: ${health}` });
+      const health = await import("../health").then((m) => m.checkHealth());
+      const lines = [
+        `Proxy: ${health.proxy.ready ? "ready" : health.proxy.ok ? "up" : "down"} (${health.proxy.detail})`,
+        `Ollama: ${health.ollama.ok ? "ok" : "down"} (${health.ollama.detail})`,
+        `Model: ${this.activeModel}`,
+      ];
+      await this.streamAnswer(lines.join("\n"));
       return;
     }
     if (trimmed === "/reset") {
-      this.ollamaHistory = [];
-      this.post({ type: "assistant", text: "Agent conversation reset." });
+      this.resetAgentHistory();
+      await this.streamAnswer("Agent conversation reset.");
       return;
     }
     if (trimmed === "/stop") {
@@ -300,14 +439,14 @@ export class AgentController {
       const repoHint = `Workspace files (top level):\n${this.listDirSummary(".")}`;
       let step = await this.askOllama(trimmed, repoHint);
 
-      for (let depth = 0; depth < 8; depth++) {
+      for (let depth = 0; depth < 15; depth++) {
         if (this._stopRequested) {
           this.post({ type: "status", text: "Stopped by user." });
           return;
         }
 
         if (step.step_type === "answer") {
-          this.post({ type: "assistant", text: step.text });
+          await this.streamAnswer(step.text);
           return;
         }
 
@@ -335,11 +474,25 @@ export class AgentController {
           continue;
         }
 
+        if (step.step_type === "find_symbol") {
+          this.post({ type: "status", text: `Looking up symbol "${step.query}"…` });
+          const hits = findSymbols(step.query);
+          step = await this.askOllama("Here are the symbol matches.", formatSymbolHits(hits));
+          continue;
+        }
+
         if (step.step_type === "request_claude") {
-          let packed = step.claudePrompt;
-          if (step.contextPaths?.length) {
-            this.post({ type: "status", text: `Reading context for Claude (${step.contextPaths.length} file(s))…` });
-            packed += "\n\n" + (await this.readContext(step.contextPaths));
+          let paths = step.contextPaths ? [...step.contextPaths] : [];
+          if (!paths.length && fs.existsSync(this.safePath("README.md"))) {
+            paths = ["README.md"];
+          }
+          let packed =
+            `[VS Code workspace]\n${this.workspaceLabel()}\n` +
+            `(Claude browser keeps this thread until /reset — continue prior context when relevant.)\n\n` +
+            step.claudePrompt;
+          if (paths.length) {
+            this.post({ type: "status", text: `Reading context for Claude (${paths.length} file(s))…` });
+            packed += "\n\n" + (await this.readContext(paths));
           }
           const claudeText = await this.callClaudeWithRotation(packed);
           step = await this.askOllama(
@@ -350,7 +503,8 @@ export class AgentController {
         }
 
         if (step.step_type === "apply_patch") {
-          const preview = step.changes
+          const patchStep = step;
+          const preview = patchStep.changes
             .map((c) => {
               if (c.hunks) {
                 return `• ${c.path} (${c.hunks.length} hunk${c.hunks.length !== 1 ? "s" : ""})`;
@@ -359,17 +513,34 @@ export class AgentController {
             })
             .join("\n");
 
-          const choice = await vscode.window.showInformationMessage(
-            `Apply ${step.changes.length} file change(s)?${step.notes ? `\n${step.notes}` : ""}\n\n${preview}`,
-            { modal: true },
-            "Apply",
-            "Cancel"
-          );
+          const diffs = patchStep.changes.map((c) => ({
+            path: c.path,
+            diff: this.buildChangeDiff(c),
+          }));
+          this.post({ type: "patchPreview", notes: patchStep.notes, diffs });
+
+          const choice = await new Promise<"Apply" | "Cancel">((resolve) => {
+            this._patchWaiter = resolve;
+            void vscode.window
+              .showInformationMessage(
+                `Apply ${patchStep.changes.length} file change(s)?${patchStep.notes ? `\n${patchStep.notes}` : ""}\n\n${preview}`,
+                { modal: true },
+                "Apply",
+                "Cancel"
+              )
+              .then((c) => {
+                if (this._patchWaiter) {
+                  resolve(c === "Apply" ? "Apply" : "Cancel");
+                  this._patchWaiter = undefined;
+                }
+              });
+          });
+
           if (choice === "Apply") {
-            await this.applyChanges(step.changes);
+            await this.applyChanges(patchStep.changes);
             this.post({
               type: "assistant",
-              text: step.notes || `Applied changes to:\n${preview}`,
+              text: patchStep.notes || `Applied changes to:\n${preview}`,
             });
           } else {
             this.post({ type: "assistant", text: "Patch not applied." });
@@ -380,9 +551,56 @@ export class AgentController {
 
       this.post({ type: "assistant", text: "Agent loop limit reached without a final answer." });
     } catch (e) {
-      this.post({ type: "assistant", text: `Error: ${e}` });
+      const msg = e instanceof Error ? e.message : String(e);
+      this.post({ type: "assistant", text: `Error: ${msg}` });
     } finally {
       this._stopRequested = false;
     }
   }
+
+  private buildChangeDiff(ch: PatchChange): string {
+    try {
+      const full = this.safePath(ch.path);
+      const oldText = fs.existsSync(full) ? fs.readFileSync(full, "utf8") : "";
+      let newText = oldText;
+      if (ch.newContent !== undefined) {
+        newText = ch.newContent;
+      } else if (ch.hunks?.length) {
+        const lines = oldText.split("\n");
+        const sorted = [...ch.hunks].sort((a, b) => b.startLine - a.startLine);
+        for (const h of sorted) {
+          const start = Math.max(0, h.startLine - 1);
+          const end = Math.min(lines.length, h.endLine);
+          lines.splice(start, end - start, ...h.newLines);
+        }
+        newText = lines.join("\n");
+      }
+      return unifiedDiff(ch.path, oldText, newText);
+    } catch (e) {
+      return `(could not build diff: ${e})`;
+    }
+  }
+}
+
+function unifiedDiff(file: string, oldText: string, newText: string): string {
+  const a = oldText.split("\n");
+  const b = newText.split("\n");
+  const lines: string[] = [`--- a/${file}`, `+++ b/${file}`];
+  const max = Math.max(a.length, b.length);
+  let i = 0;
+  while (i < max) {
+    if (a[i] === b[i]) {
+      i++;
+      continue;
+    }
+    const start = i;
+    while (i < max && a[i] !== b[i]) i++;
+    lines.push(`@@ -${start + 1} +${start + 1} @@`);
+    for (let j = start; j < i; j++) {
+      if (j < a.length) lines.push(`-${a[j]}`);
+      if (j < b.length) lines.push(`+${b[j]}`);
+    }
+  }
+  if (lines.length === 2) lines.push("@@ (no line changes detected) @@");
+  return lines.slice(0, 400).join("\n");
 }
