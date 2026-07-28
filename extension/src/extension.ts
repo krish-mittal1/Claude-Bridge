@@ -107,6 +107,23 @@ export function activate(context: vscode.ExtensionContext): void {
 
   void runOnboarding(context);
   void maybeAutoStartProxy(context);
+
+  // Auto-reset agent + Claude thread when the primary workspace folder changes
+  let lastFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "";
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeWorkspaceFolders(async () => {
+      const next = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "";
+      if (!next || next === lastFolder) return;
+      lastFolder = next;
+      const host = chatProvider?.getHost();
+      if (!host) return;
+      await host.resetConversation();
+      const name = path.basename(next);
+      vscode.window.showInformationMessage(
+        `Claude Bridge: reset chat for new folder "${name}" so Claude doesn't reuse the old project context.`
+      );
+    })
+  );
 }
 
 export function deactivate(): void {
