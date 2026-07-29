@@ -4,7 +4,7 @@ export function getWebviewHtml(): string {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:;" />
   <title>Claude Bridge</title>
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -98,7 +98,7 @@ export function getWebviewHtml(): string {
       color: var(--fg-dim);
       border: 1px solid var(--border);
     }
-    #export-md, #term-btn {
+    #export-md, #term-btn, #undo-btn, #restart-proxy-btn {
       font-size: 10px;
       padding: 2px 6px;
       background: transparent;
@@ -106,6 +106,8 @@ export function getWebviewHtml(): string {
       border: 1px solid var(--border);
       cursor: pointer;
     }
+    #undo-btn { color: var(--accent); border-color: var(--accent); }
+    #restart-proxy-btn { color: #f9e2af; border-color: #f9e2af; }
     #ctx-gauge {
       width: 48px;
       height: 6px;
@@ -316,6 +318,30 @@ export function getWebviewHtml(): string {
     }
     .md pre:hover .copy-btn { opacity: 1; }
     .md pre .copy-btn:hover { background: var(--accent); color: var(--btn-fg); }
+    .md pre .apply-btn {
+      position: absolute;
+      top: 4px;
+      right: 60px;
+      font-size: 10px;
+      padding: 2px 8px;
+      background: var(--border);
+      color: var(--fg);
+      border: none;
+      border-radius: 4px;
+      cursor: pointer;
+      opacity: 0;
+      transition: opacity 0.15s;
+    }
+    .md pre:hover .apply-btn { opacity: 1; }
+    .md pre .apply-btn:hover { background: #a6e3a1; color: #1e1e2e; }
+    #autoscroll-btn {
+      font-size: 10px;
+      padding: 2px 6px;
+      background: transparent;
+      color: var(--fg-dim);
+      border: 1px solid var(--border);
+      cursor: pointer;
+    }
     .md pre code {
       display: block;
       padding: 28px 12px 12px;
@@ -372,17 +398,75 @@ export function getWebviewHtml(): string {
     }
 
     /* ── Input area ──────────────────────────────────────────────── */
+    /* ── Attachment preview strip ────────────────────────────────── */
+    #attach-preview {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 6px;
+    }
+    .attach-chip {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px 8px;
+      background: var(--surface);
+      border: 1px solid var(--accent);
+      border-radius: 12px;
+      font-size: 11px;
+      color: var(--accent);
+      max-width: 180px;
+    }
+    .attach-chip img {
+      width: 20px;
+      height: 20px;
+      object-fit: cover;
+      border-radius: 2px;
+      flex-shrink: 0;
+    }
+    .attach-chip .chip-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .attach-chip .chip-remove {
+      cursor: pointer;
+      color: var(--fg-dim);
+      font-size: 13px;
+      line-height: 1;
+      flex-shrink: 0;
+      border: none;
+      background: none;
+      padding: 0;
+      font-weight: 400;
+    }
+    .attach-chip .chip-remove:hover { color: var(--stop-bg); }
+
     #input-area {
       border-top: 1px solid var(--border);
       background: var(--surface);
       padding: 10px 12px;
       flex-shrink: 0;
     }
+    #input-area.drag-over {
+      border-top-color: var(--accent);
+      background: color-mix(in srgb, var(--surface) 85%, var(--accent));
+    }
     #input-row {
       display: flex;
       gap: 8px;
       align-items: flex-end;
     }
+
+    #attach-btn {
+      background: transparent;
+      color: var(--fg-dim);
+      border: 1px solid var(--border);
+      padding: 6px 8px;
+      font-size: 14px;
+      line-height: 1;
+    }
+    #attach-btn:hover { color: var(--accent); border-color: var(--accent); }
     #input {
       flex: 1;
       resize: none;
@@ -462,9 +546,13 @@ export function getWebviewHtml(): string {
       <select id="profile-select" title="Claude account profile"></select>
       <span class="health-pill bad" id="health-proxy" title="Claude proxy">proxy</span>
       <span class="health-pill bad" id="health-ollama" title="Ollama">ollama</span>
+      <span class="health-pill bad" id="health-selectors" title="Claude.ai selectors" style="display:none">sel</span>
       <div id="ctx-gauge" title="Ollama context budget"><span id="ctx-fill"></span></div>
       <button id="export-md" type="button" title="Copy chat as markdown">MD</button>
       <button id="term-btn" type="button" title="Capture terminal output">Term</button>
+      <button id="undo-btn" type="button" title="Undo last applied patch" style="display:none">↩ undo</button>
+      <button id="restart-proxy-btn" type="button" title="Restart proxy server" style="display:none">⟳ proxy</button>
+      <button id="autoscroll-btn" type="button" title="Auto-scroll: ON">⤓</button>
       <button id="refresh-health" type="button">↻</button>
     </div>
 
@@ -479,14 +567,17 @@ export function getWebviewHtml(): string {
 
     <div id="input-area">
       <div id="quick-actions"></div>
+      <div id="attach-preview"></div>
       <div id="input-row">
-        <textarea id="input" rows="1" placeholder="Message… (Shift+Enter for newline)"></textarea>
+        <button id="attach-btn" type="button" title="Attach file or image (or drag &amp; drop)">📎</button>
+        <input type="file" id="file-input" multiple style="display:none" />
+        <textarea id="input" rows="1" placeholder="Message… (Shift+Enter for newline, drag &amp; drop files here)"></textarea>
         <div class="btn-group">
           <button id="send-btn">Send</button>
           <button id="stop-btn" title="Stop the current agent loop">Stop</button>
         </div>
       </div>
-      <div id="hint">Enter send · MD export · Term capture · /model · /profile · /status · /reset · /stop</div>
+      <div id="hint">Enter send · 📎 attach · /help · /model · /profile · /status · /reset · /export · /commit · /fix-errors · /stop</div>
     </div>
   </div>
 
@@ -505,8 +596,12 @@ export function getWebviewHtml(): string {
     const quickActionsEl = document.getElementById('quick-actions');
     const ctxGauge = document.getElementById('ctx-gauge');
     const ctxFill = document.getElementById('ctx-fill');
+    const undoBtn = document.getElementById('undo-btn');
+    const restartProxyBtn = document.getElementById('restart-proxy-btn');
+    const autoscrollBtn = document.getElementById('autoscroll-btn');
 
     let busy = false;
+    let autoScroll = true;
     let streamEl = null;
     let streamText = '';
     let streamCursor = null;
@@ -537,17 +632,130 @@ export function getWebviewHtml(): string {
       });
     }
 
+    const healthSelectors = document.getElementById('health-selectors');
+
     function setHealth(health) {
       if (!health) return;
       const p = health.proxy || {};
       const o = health.ollama || {};
+      const s = health.selectors || {};
       healthProxy.textContent = p.ready ? 'proxy ✓' : (p.ok ? 'proxy…' : 'proxy ✗');
       healthProxy.className = 'health-pill ' + (p.ready ? 'ok' : 'bad');
       healthOllama.textContent = o.ok ? 'ollama ✓' : 'ollama ✗';
       healthOllama.className = 'health-pill ' + (o.ok ? 'ok' : 'bad');
       healthProxy.title = p.detail || '';
       healthOllama.title = o.detail || '';
+      // Show selector pill only when the proxy is ready (so it's meaningful)
+      if (p.ready) {
+        healthSelectors.style.display = '';
+        healthSelectors.textContent = s.ok ? 'sel ✓' : 'sel ✗';
+        healthSelectors.className = 'health-pill ' + (s.ok ? 'ok' : 'bad');
+        healthSelectors.title = s.ok
+          ? 'Claude.ai selectors OK'
+          : 'Selector broken: ' + (s.detail || 'unknown') + ' — run scripts/update_selectors.py';
+      } else {
+        healthSelectors.style.display = 'none';
+      }
+      // Show restart button when proxy is not reachable
+      restartProxyBtn.style.display = p.ok ? 'none' : '';
     }
+
+    // ── File / image attachment ────────────────────────────────────────
+    const attachBtn     = document.getElementById('attach-btn');
+    const fileInput     = document.getElementById('file-input');
+    const attachPreview = document.getElementById('attach-preview');
+    const inputArea     = document.getElementById('input-area');
+
+    // Pending attachments: { name, content (text to inject into message) }
+    const pendingAttachments = [];
+    const MAX_IMAGE_BYTES = 512 * 1024;   // 512 KB — base64 balloons context fast
+    const MAX_TEXT_BYTES  = 200 * 1024;   // 200 KB
+
+    function showAttachError(msg) {
+      const chip = document.createElement('div');
+      chip.className = 'attach-chip';
+      chip.style.borderColor = 'var(--stop-bg)';
+      chip.innerHTML =
+        '<span class="chip-name">' + esc(msg) + '</span>' +
+        '<button class="chip-remove" type="button" title="Dismiss">×</button>';
+      chip.querySelector('.chip-remove').addEventListener('click', () => chip.remove());
+      attachPreview.appendChild(chip);
+      setTimeout(() => chip.remove(), 6000);
+    }
+
+    function addAttachment(file) {
+      const isImage = file.type.startsWith('image/');
+      if (isImage && file.size > MAX_IMAGE_BYTES) {
+        showAttachError(file.name + ' is too large (max 512 KB for images)');
+        return;
+      }
+      if (!isImage && file.size > MAX_TEXT_BYTES) {
+        showAttachError(file.name + ' is too large (max 200 KB for text files)');
+        return;
+      }
+
+      const reader = new FileReader();
+
+      reader.onload = (ev) => {
+        const result = ev.target.result;
+        let content = '';
+        let previewHtml = '';
+
+        if (isImage) {
+          // Data URI — show a thumbnail, include the base64 in the message
+          content = '\\n\\n[Attached image: ' + file.name + ']\\n' +
+                    '![' + file.name + '](' + result + ')';
+          previewHtml = '<img src="' + result + '" alt="' + esc(file.name) + '">';
+        } else {
+          // Text / code file — include content as a fenced code block
+          const ext = file.name.split('.').pop() || '';
+          content = '\\n\\n[Attached file: ' + file.name + ']\\n' +
+                    '\`\`\`' + ext + '\\n' + result + '\\n\`\`\`';
+          previewHtml = '';
+        }
+
+        const attachment = { name: file.name, content };
+        pendingAttachments.push(attachment);
+
+        const chip = document.createElement('div');
+        chip.className = 'attach-chip';
+        chip.innerHTML = (previewHtml ? previewHtml : '') +
+          '<span class="chip-name">' + esc(file.name) + '</span>' +
+          '<button class="chip-remove" type="button" title="Remove">×</button>';
+        chip.querySelector('.chip-remove').addEventListener('click', () => {
+          const idx = pendingAttachments.indexOf(attachment);
+          if (idx !== -1) pendingAttachments.splice(idx, 1);
+          chip.remove();
+        });
+        attachPreview.appendChild(chip);
+      };
+
+      if (isImage) {
+        reader.readAsDataURL(file);
+      } else {
+        reader.readAsText(file);
+      }
+    }
+
+    attachBtn.addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', (e) => {
+      Array.from(e.target.files || []).forEach(addAttachment);
+      fileInput.value = '';
+    });
+
+    // Drag and drop onto the input area
+    inputArea.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      inputArea.classList.add('drag-over');
+    });
+    inputArea.addEventListener('dragleave', () => {
+      inputArea.classList.remove('drag-over');
+    });
+    inputArea.addEventListener('drop', (e) => {
+      e.preventDefault();
+      inputArea.classList.remove('drag-over');
+      Array.from(e.dataTransfer.files || []).forEach(addAttachment);
+    });
 
     function fillProfiles(profiles, active) {
       profileSelect.innerHTML = '';
@@ -565,6 +773,37 @@ export function getWebviewHtml(): string {
     });
     document.getElementById('refresh-health').addEventListener('click', () => {
       vscode.postMessage({ type: 'refreshHealth' });
+    });
+    undoBtn.addEventListener('click', () => {
+      vscode.postMessage({ type: 'undoPatch' });
+      undoBtn.style.display = 'none';
+    });
+    restartProxyBtn.addEventListener('click', () => {
+      vscode.postMessage({ type: 'restartProxy' });
+    });
+    messagesEl.addEventListener('scroll', () => {
+      const atBottom = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 60;
+      if (!atBottom && autoScroll) {
+        autoScroll = false;
+        autoscrollBtn.textContent = '⤒';
+        autoscrollBtn.title = 'Auto-scroll paused — click to resume';
+        autoscrollBtn.style.color = 'var(--accent)';
+        autoscrollBtn.style.borderColor = 'var(--accent)';
+      } else if (atBottom && !autoScroll) {
+        autoScroll = true;
+        autoscrollBtn.textContent = '⤓';
+        autoscrollBtn.title = 'Auto-scroll: ON';
+        autoscrollBtn.style.color = '';
+        autoscrollBtn.style.borderColor = '';
+      }
+    });
+    autoscrollBtn.addEventListener('click', () => {
+      autoScroll = true;
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+      autoscrollBtn.textContent = '⤓';
+      autoscrollBtn.title = 'Auto-scroll: ON';
+      autoscrollBtn.style.color = '';
+      autoscrollBtn.style.borderColor = '';
     });
     document.getElementById('export-md').addEventListener('click', () => {
       const md = transcript.map(t => {
@@ -648,6 +887,7 @@ export function getWebviewHtml(): string {
         return (
           '<pre>' +
           '<span class="lang-label">' + esc(lang) + '</span>' +
+          '<button class="apply-btn" onclick="applyCode(this)">Apply</button>' +
           '<button class="copy-btn" onclick="copyCode(this)">Copy</button>' +
           '<code>' + esc(code) + '</code>' +
           '</pre>'
@@ -666,6 +906,14 @@ export function getWebviewHtml(): string {
       }).catch(() => {
         btn.textContent = 'Error';
       });
+    }
+
+    function applyCode(btn) {
+      const code = btn.parentElement.querySelector('code').textContent || '';
+      vscode.postMessage({ type: 'applyCodeBlock', code });
+      const orig = btn.textContent;
+      btn.textContent = 'Applying…';
+      setTimeout(() => { btn.textContent = orig; }, 1500);
     }
 
     // ── Append message ─────────────────────────────────────────────────
@@ -706,7 +954,7 @@ export function getWebviewHtml(): string {
 
       wrapper.appendChild(bubble);
       messagesEl.appendChild(wrapper);
-      messagesEl.scrollTop = messagesEl.scrollHeight;
+      if (autoScroll) messagesEl.scrollTop = messagesEl.scrollHeight;
       transcript.push({
         role: type === 'user' ? 'user' : type === 'status' ? 'status' : 'assistant',
         text: String(text || ''),
@@ -738,7 +986,7 @@ export function getWebviewHtml(): string {
         card.remove();
       });
       messagesEl.appendChild(card);
-      messagesEl.scrollTop = messagesEl.scrollHeight;
+      if (autoScroll) messagesEl.scrollTop = messagesEl.scrollHeight;
     }
 
     // ── Busy state ─────────────────────────────────────────────────────
@@ -756,10 +1004,35 @@ export function getWebviewHtml(): string {
 
     // ── Send ───────────────────────────────────────────────────────────
     function send() {
-      const text = inputEl.value.trim();
-      if (!text || busy) return;
+      const typed = inputEl.value.trim();
+      if ((!typed && pendingAttachments.length === 0) || busy) return;
+
+      // /export: collect transcript and ask extension to save it as a file
+      if (typed === '/export') {
+        inputEl.value = '';
+        inputEl.style.height = 'auto';
+        const md = transcript.map(t => {
+          if (t.role === 'user') return '### You\\n\\n' + t.text;
+          if (t.role === 'status') return '_' + t.text + '_';
+          return '### Assistant\\n\\n' + t.text;
+        }).join('\\n\\n');
+        vscode.postMessage({ type: 'exportChat', content: md });
+        return;
+      }
+
+      // Merge typed text + attachment content blocks
+      let text = typed;
+      if (pendingAttachments.length > 0) {
+        text += pendingAttachments.map(a => a.content).join('');
+        pendingAttachments.length = 0;
+        attachPreview.innerHTML = '';
+      }
+      text = text.trim();
+      if (!text) return;
+
       lastUserText = text;
-      appendMsg('user', text);
+      // Show only the typed portion in the bubble (attachments shown as chips above)
+      appendMsg('user', typed || '[file attachment]');
       typingLabel.textContent = 'Agent thinking…';
       typingEl.classList.remove('streaming');
       setBusy(true);
@@ -832,6 +1105,11 @@ export function getWebviewHtml(): string {
       if (m.type === 'clear') {
         messagesEl.innerHTML = '';
         transcript.length = 0;
+        undoBtn.style.display = 'none';
+        return;
+      }
+      if (m.type === 'patchUndoAvailable') {
+        undoBtn.style.display = '';
         return;
       }
       if (m.type === 'userEcho') {
@@ -864,7 +1142,7 @@ export function getWebviewHtml(): string {
         streamCursor = document.createElement('span');
         streamCursor.className = 'cursor-blink';
         bubble.appendChild(streamCursor);
-        messagesEl.scrollTop = messagesEl.scrollHeight;
+        if (autoScroll) messagesEl.scrollTop = messagesEl.scrollHeight;
         return;
       }
       if (m.type === 'assistant') {
@@ -879,7 +1157,13 @@ export function getWebviewHtml(): string {
         setBusy(false);
       } else if (m.type === 'status') {
         appendMsg('status', m.text);
-        if (m.text === 'Stopped by user.') setBusy(false);
+        if (m.text === 'Stopped by user.') {
+          setBusy(false);
+        } else if (busy) {
+          // Mirror current step in the typing indicator so users see progress
+          const label = m.text.length > 50 ? m.text.slice(0, 47) + '\\u2026' : m.text;
+          typingLabel.textContent = label;
+        }
       } else if (m.type === 'done') {
         if (streamCursor) { streamCursor.remove(); streamCursor = null; }
         streamEl = null;
