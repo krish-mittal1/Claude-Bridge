@@ -1,3 +1,4 @@
+import { execFileSync } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
@@ -24,6 +25,11 @@ const SKIP_DIRS = new Set([
   ".nuxt",
 ]);
 
+const SENSITIVE_PATTERNS = [
+  /\.env$/i, /credentials/i, /\.pem$/i, /\.key$/i, /secret/i,
+  /private/i, /id_rsa/i, /id_ed25519/i, /\.p12$/i, /\.pfx$/i, /api[_-]?key/i,
+];
+
 const SEARCHABLE_EXTS = new Set([
   ".ts", ".tsx", ".js", ".jsx", ".py", ".json", ".md", ".txt",
   ".css", ".scss", ".html", ".yaml", ".yml", ".toml", ".ini",
@@ -42,7 +48,8 @@ export type UiMessage =
       diffs: { path: string; diff: string }[];
     }
   | { type: "contextUsage"; used: number; budget: number }
-  | { type: "sessionExpired"; profileId: string };
+  | { type: "sessionExpired"; profileId: string }
+  | { type: "patchUndoAvailable" };
 
 export class AgentController {
   private ollamaHistory: { role: string; content: string }[] = [];
@@ -50,6 +57,7 @@ export class AgentController {
   private activeModel: string;
   private _stopRequested = false;
   private _patchWaiter: ((choice: "Apply" | "Cancel") => void) | undefined;
+  private _lastPatchSnapshot: { path: string; content: string; existed: boolean }[] = [];
 
   constructor(private readonly post: (msg: UiMessage) => void) {
     this.activeModel = getOllamaConfig().model;
@@ -75,8 +83,93 @@ export class AgentController {
     this._stopRequested = true;
   }
 
+  /** Snapshot file contents before a patch so it can be undone. */
+  private snapFiles(changes: { path: string }[]): void {
+    this._lastPatchSnapshot = changes.map((ch) => {
+      const full = this.safePath(ch.path);
+      const existed = fs.existsSync(full);
+      return { path: ch.path, content: existed ? fs.readFileSync(full, "utf8") : "", existed };
+    });
+  }
+
+  /** Restore files to their state before the last applied patch. */
+  async undoLastPatch(): Promise<void> {
+    const snap = this._lastPatchSnapshot;
+    if (!snap.length) {
+      this.post({ type: "assistant", text: "Nothing to undo — no patch has been applied this session." });
+      return;
+    }
+    this._lastPatchSnapshot = [];
+    const edit = new vscode.WorkspaceEdit();
+    for (const { path: rel, content, existed } of snap) {
+      const full = this.safePath(rel);
+      const uri = vscode.Uri.file(full);
+      if (!existed) {
+        if (fs.existsSync(full)) edit.deleteFile(uri, { ignoreIfNotExists: true });
+      } else if (fs.existsSync(full)) {
+        const doc = await vscode.workspace.openTextDocument(uri);
+        const range = new vscode.Range(doc.positionAt(0), doc.positionAt(doc.getText().length));
+        edit.replace(uri, range, content);
+      } else {
+        edit.createFile(uri, { contents: Buffer.from(content, "utf8") });
+      }
+    }
+    const ok = await vscode.workspace.applyEdit(edit);
+    this.post({
+      type: "assistant",
+      text: ok
+        ? `Undid patch — ${snap.length} file(s) restored to pre-patch state.`
+        : "Undo failed — workspace.applyEdit returned false.",
+    });
+  }
+
   resetAgentHistory(): void {
     this.ollamaHistory = [];
+  }
+
+  /**
+   * When history is getting full, summarize the oldest turns instead of just
+   * dropping them — preserves key decisions and file names across long sessions.
+   */
+  private async maybeSummarizeHistory(): Promise<void> {
+    const { used, budget } = this.historyUsage();
+    if (used < budget * 0.7 || this.ollamaHistory.length < 7) return;
+
+    const sys = this.ollamaHistory[0];
+    const oldest = this.ollamaHistory.slice(1, 5);
+    const rest = this.ollamaHistory.slice(5);
+    const { baseUrl } = getOllamaConfig();
+    let summary = "";
+    try {
+      // formatJson:false — the agent loop normally pins Ollama to JSON output,
+      // but here we want prose. Leaving it on returns a JSON blob as the summary.
+      for await (const delta of ollamaChatStream(
+        baseUrl,
+        this.activeModel,
+        [
+          {
+            role: "user",
+            content:
+              "Summarize this prior conversation in 3-4 sentences. Keep: file names, key decisions, code snippets discussed, conclusions reached. Be concise.\n\n" +
+              oldest.map((m) => `${m.role}: ${m.content.slice(0, 500)}`).join("\n---\n"),
+          },
+        ],
+        { formatJson: false }
+      )) {
+        if (this._stopRequested) break;
+        summary += delta;
+      }
+      if (!summary.trim()) return; // nothing usable — let pruneHistory handle it
+      this.ollamaHistory = [
+        sys,
+        { role: "user", content: `[Earlier conversation summary]: ${summary.trim()}` },
+        { role: "assistant", content: '{"step_type":"answer","text":"Understood."}' },
+        ...rest,
+      ];
+      this.post({ type: "status", text: "Compressed older context to fit context window" });
+    } catch {
+      // Summarization failed — fall back to hard prune below
+    }
   }
 
   /**
@@ -102,13 +195,17 @@ export class AgentController {
   private async streamAnswer(text: string): Promise<void> {
     // Prefer real streamed presentation: emit as one stream then finalize.
     // (Ollama JSON step already completed; this is the user-facing answer.)
+    //
+    // NOTE: deliberately no `streamEnd` here. `streamEnd` clears the webview's
+    // active stream bubble, so emitting it before `assistant` would append a
+    // *second* bubble with the same text. The `assistant` message below
+    // finalises the live bubble in place.
     const size = 24;
     for (let i = 0; i < text.length; i += size) {
       if (this._stopRequested) break;
       this.post({ type: "stream", delta: text.slice(i, i + size) });
       await new Promise((r) => setTimeout(r, 4));
     }
-    this.post({ type: "streamEnd" });
     this.post({ type: "assistant", text });
   }
 
@@ -141,37 +238,78 @@ export class AgentController {
   }
 
   async readContext(paths: string[]): Promise<string> {
-    const chunks: string[] = [];
-    for (const rel of paths) {
-      const full = this.safePath(rel);
-      if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
-        chunks.push(`--- ${rel} (missing) ---`);
-        continue;
-      }
-      const text = fs.readFileSync(full, "utf8");
-      const truncated = text.length > 30000;
-      chunks.push(
-        `--- ${rel} ---\n${text.slice(0, 30000)}${truncated ? "\n[... TRUNCATED — file continues beyond 30 000 chars ...]" : ""}`
+    // Warn before sending sensitive files to Claude
+    const sensitive = paths.filter((p) => SENSITIVE_PATTERNS.some((re) => re.test(p)));
+    if (sensitive.length > 0) {
+      const pick = await vscode.window.showWarningMessage(
+        `About to send potentially sensitive file(s) to Claude:\n${sensitive.join(", ")}`,
+        { modal: true },
+        "Send anyway",
+        "Cancel"
       );
+      if (pick !== "Send anyway") {
+        throw new Error(`Cancelled — sensitive file not sent: ${sensitive.join(", ")}`);
+      }
     }
+
+    // Read all files in parallel
+    const chunks = await Promise.all(
+      paths.map(async (rel) => {
+        const full = this.safePath(rel);
+        if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
+          return `--- ${rel} (missing) ---`;
+        }
+        const text = await fs.promises.readFile(full, "utf8");
+        const truncated = text.length > 30000;
+        return `--- ${rel} ---\n${text.slice(0, 30000)}${truncated ? "\n[... TRUNCATED — file continues beyond 30 000 chars ...]" : ""}`;
+      })
+    );
     return chunks.join("\n\n");
   }
 
-  private listDirSummary(relDir = "."): string {
-    const root = this.workspaceRoot();
-    const target = path.resolve(root, relDir);
-    if (!target.startsWith(root)) {
-      return "(path escapes workspace)";
-    }
-    if (!fs.existsSync(target)) {
-      return `(directory not found: ${relDir})`;
-    }
-    const names: string[] = [];
-    for (const ent of fs.readdirSync(target, { withFileTypes: true })) {
-      if (SKIP_DIRS.has(ent.name)) continue;
-      names.push(ent.isDirectory() ? `${ent.name}/` : ent.name);
-    }
-    return `Contents of ${relDir}:\n` + names.slice(0, 120).join("\n");
+  private listDirSummary(relDir = ".", maxDepth = 0): string {
+    const root = path.resolve(this.workspaceRoot());
+    const lines: string[] = [];
+
+    const walk = (dir: string, depth: number) => {
+      const target = path.resolve(root, dir);
+      // Require a separator: bare startsWith() would let a sibling directory
+      // like "<root>-other" pass as if it were inside the workspace.
+      if (target !== root && !target.startsWith(root + path.sep)) return;
+      if (!fs.existsSync(target)) return;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(target, { withFileTypes: true });
+      } catch { return; }
+
+      const sorted = entries
+        .filter((e) => !SKIP_DIRS.has(e.name))
+        .sort((a, b) => (a.isDirectory() !== b.isDirectory() ? (a.isDirectory() ? -1 : 1) : a.name.localeCompare(b.name)));
+
+      const limit = depth === 0 ? 60 : 30;
+      for (const ent of sorted.slice(0, limit)) {
+        const indent = "  ".repeat(depth);
+        lines.push(indent + (ent.isDirectory() ? `${ent.name}/` : ent.name));
+        if (ent.isDirectory() && depth < maxDepth) {
+          walk(path.join(dir, ent.name), depth + 1);
+        }
+      }
+      if (sorted.length > limit) lines.push("  ".repeat(depth) + `… (${sorted.length - limit} more)`);
+    };
+
+    walk(relDir, 0);
+    const header = relDir === "." ? "Project structure:\n" : `Contents of ${relDir}:\n`;
+    return header + lines.slice(0, 200).join("\n");
+  }
+
+  private activeFileHint(): string {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor || editor.document.uri.scheme !== "file") return "";
+    const folder = vscode.workspace.workspaceFolders?.[0];
+    if (!folder) return "";
+    const rel = path.relative(folder.uri.fsPath, editor.document.uri.fsPath).replace(/\\/g, "/");
+    const line = editor.selection.active.line + 1;
+    return `Currently open in editor: ${rel} (cursor at line ${line})`;
   }
 
   /**
@@ -246,7 +384,15 @@ export class AgentController {
     if (this.ollamaHistory.length === 0) {
       this.ollamaHistory.push({ role: "system", content: AGENT_SYSTEM_PROMPT });
     }
-    this.pruneHistory();
+    await this.maybeSummarizeHistory(); // compress old turns before hard-pruning
+    this.pruneHistory();                // safety net
+    const { used, budget } = this.historyUsage();
+    if (used > budget * 0.85) {
+      this.post({
+        type: "status",
+        text: `Context ${Math.round((used / budget) * 100)}% full — older messages pruned to fit`,
+      });
+    }
     const content = extra ? `${userText}\n\n${extra}` : userText;
     this.ollamaHistory.push({ role: "user", content });
     this.emitContextUsage();
@@ -277,12 +423,21 @@ export class AgentController {
         return parseAgentStep(raw);
       } catch (e) {
         lastErr = String(e);
-        this.ollamaHistory.push({
-          role: "user",
-          content:
-            'Invalid. Reply with ONLY JSON like: {"step_type":"list_dir","dir":"."} or {"step_type":"answer","text":"..."} or {"step_type":"request_context","paths":["README.md"]}',
-        });
+        // Roll the malformed reply back out of history. Keeping it (plus a
+        // correction turn) on every retry permanently poisons the context with
+        // examples of bad output and burns the char budget.
+        this.ollamaHistory.pop();
+        if (attempt < 2) {
+          this.ollamaHistory.push({
+            role: "user",
+            content:
+              'Your last reply was not valid JSON. Reply with ONLY JSON like: {"step_type":"list_dir","dir":"."} or {"step_type":"answer","text":"..."} or {"step_type":"request_context","paths":["README.md"]}',
+          });
+        }
       }
+    }
+    if (lastErr) {
+      this.post({ type: "status", text: `Ollama JSON parse failed: ${lastErr.slice(0, 120)}` });
     }
     this.post({
       type: "status",
@@ -296,7 +451,18 @@ export class AgentController {
     return { step_type: "list_dir", dir: "." };
   }
 
-  private async callClaudeWithRotation(prompt: string): Promise<string> {
+  /**
+   * Call Claude with profile rotation and SSE streaming.
+   *
+   * @param suppressStreamEnd - When true, do NOT emit streamEnd after streaming
+   *   completes. Use this for direct_answer so the streaming bubble stays alive
+   *   until we emit the final `assistant` message (which finalises it in-place
+   *   instead of creating a duplicate bubble).
+   */
+  private async callClaudeWithRotation(
+    prompt: string,
+    { suppressStreamEnd = false }: { suppressStreamEnd?: boolean } = {}
+  ): Promise<string> {
     const cfg = vscode.workspace.getConfiguration("claudeBridge");
     const active = cfg.get<string>("activeClaudeProfile", "default");
     const { profiles, claudeStream } = await import("./claude").then((m) => ({
@@ -320,13 +486,21 @@ export class AgentController {
             this.post({ type: "stream", delta });
             full += delta;
           }
+          // A stop mid-stream leaves `full` truncated — never hand that back as
+          // a finished answer (it could be fed into apply_patch).
+          if (this._stopRequested) {
+            this.post({ type: "streamEnd" });
+            throw new Error("Stopped by user");
+          }
           if (isSessionExpiredText(full)) {
             throw Object.assign(new Error(full || "Claude session expired"), {
               status: 503,
               code: "session_expired",
             });
           }
-          this.post({ type: "streamEnd" });
+          if (!suppressStreamEnd) {
+            this.post({ type: "streamEnd" });
+          }
           this.profileIndex = (start + i + 1) % ordered.length;
           return full;
         } catch (e: unknown) {
@@ -394,15 +568,21 @@ export class AgentController {
       // ── Targeted hunk edits ───────────────────────────────────────────
       if (ch.hunks && ch.hunks.length > 0) {
         if (!fs.existsSync(full)) {
-          this.post({ type: "status", text: `Skipping hunks for missing file: ${ch.path}` });
+          // New file: create it with hunk lines as its content
+          const newContent = ch.hunks.flatMap((h) => h.newLines).join("\n");
+          edit.createFile(uri, { contents: Buffer.from(newContent, "utf8") });
           continue;
         }
         const doc = await vscode.workspace.openTextDocument(uri);
+        const lastIdx = doc.lineCount - 1;
         // Apply hunks from bottom to top to avoid line number drift
         const sortedHunks = [...ch.hunks].sort((a, b) => b.startLine - a.startLine);
         for (const hunk of sortedHunks) {
-          const startIdx = Math.max(0, hunk.startLine - 1);      // 1-indexed → 0-indexed
-          const endIdx = Math.min(doc.lineCount - 1, hunk.endLine - 1);
+          // Clamp both ends into the document. A model can emit line numbers
+          // past EOF or with start > end; an unclamped Range would silently
+          // normalise and clobber the wrong region.
+          const startIdx = Math.min(Math.max(0, hunk.startLine - 1), lastIdx);
+          const endIdx = Math.min(Math.max(startIdx, hunk.endLine - 1), lastIdx);
           const startPos = new vscode.Position(startIdx, 0);
           const endPos = new vscode.Position(endIdx, doc.lineAt(endIdx).text.length);
           edit.replace(uri, new vscode.Range(startPos, endPos), hunk.newLines.join("\n"));
@@ -426,6 +606,21 @@ export class AgentController {
     this._stopRequested = false;
 
     // ── Slash commands ─────────────────────────────────────────────────
+    if (trimmed === "/help") {
+      await this.streamAnswer(
+        `**Available commands:**\n` +
+        `\`/help\` — show this message\n` +
+        `\`/reset\` — clear conversation and start fresh\n` +
+        `\`/stop\` — interrupt the current agent loop\n` +
+        `\`/model <name>\` — switch Ollama model (e.g. \`/model qwen2.5-coder:7b\`)\n` +
+        `\`/profile <id>\` — switch Claude account profile\n` +
+        `\`/status\` — show proxy, Ollama, and context health\n` +
+        `\`/commit\` — generate a commit message from staged changes\n` +
+        `\`/fix-errors\` — send all VS Code errors to Claude to fix\n` +
+        `\`/export\` — save this chat as a Markdown file`
+      );
+      return;
+    }
     if (trimmed.startsWith("/model ")) {
       this.setModel(trimmed.slice(7).trim());
       return;
@@ -442,13 +637,104 @@ export class AgentController {
     }
     if (trimmed === "/status") {
       const health = await import("../health").then((m) => m.checkHealth());
+      const { used, budget } = this.historyUsage();
+      const pct = Math.round((used / budget) * 100);
+      const cfg = vscode.workspace.getConfiguration("claudeBridge");
+      const activeProfile = cfg.get<string>("activeClaudeProfile", "default");
       const lines = [
-        `Proxy: ${health.proxy.ready ? "ready" : health.proxy.ok ? "up" : "down"} (${health.proxy.detail})`,
-        `Ollama: ${health.ollama.ok ? "ok" : "down"} (${health.ollama.detail})`,
-        `Model: ${this.activeModel}`,
+        `**Proxy:** ${health.proxy.ready ? "ready ✓" : health.proxy.ok ? "up (not logged in)" : "down ✗"} — ${health.proxy.detail}`,
+        `**Ollama:** ${health.ollama.ok ? "ok ✓" : "down ✗"} — ${health.ollama.detail}`,
+        `**Model:** ${this.activeModel}`,
+        `**Claude profile:** ${activeProfile}`,
+        `**Context:** ${used.toLocaleString()} / ${budget.toLocaleString()} chars (${pct}%)`,
       ];
       await this.streamAnswer(lines.join("\n"));
       return;
+    }
+    if (trimmed === "/commit") {
+      const root = this.workspaceRoot();
+      let staged: string;
+      try {
+        staged = execFileSync("git", ["diff", "--staged"], {
+          cwd: root,
+          encoding: "utf8",
+          maxBuffer: 200_000,
+          timeout: 10_000,
+        }).trim();
+      } catch (e) {
+        await this.streamAnswer(`git error: ${e instanceof Error ? e.message : String(e)}`);
+        return;
+      }
+      if (!staged) {
+        await this.streamAnswer("No staged changes. Run `git add` first, then `/commit`.");
+        return;
+      }
+      this.post({ type: "status", text: "Asking Claude to write a commit message…" });
+      const raw = await this.callClaudeWithRotation(
+        `Write a conventional commit message for these staged changes.\n` +
+        `Format: <type>(<scope>): <subject>\\n\\n<optional body>\n` +
+        `Output only the commit message — no markdown fencing, no explanation.\n\n` +
+        staged.slice(0, 8000),
+        { suppressStreamEnd: true }
+      );
+      // Claude often wraps the message in a fence despite instructions.
+      const msg = raw.replace(/^\s*```[a-z]*\n?/i, "").replace(/```\s*$/, "").trim();
+      this.post({ type: "assistant", text: msg });
+
+      const pick = await vscode.window.showInformationMessage(
+        "Commit with this message?",
+        "Commit now",
+        "Copy",
+        "Dismiss"
+      );
+      if (pick === "Commit now") {
+        try {
+          execFileSync("git", ["commit", "-m", msg], {
+            cwd: root,
+            encoding: "utf8",
+            timeout: 15_000,
+          });
+          const sha = execFileSync("git", ["rev-parse", "--short", "HEAD"], {
+            cwd: root,
+            encoding: "utf8",
+            timeout: 5_000,
+          }).trim();
+          this.post({ type: "status", text: `Committed ${sha}` });
+        } catch (e) {
+          this.post({
+            type: "assistant",
+            text: `Commit failed: ${e instanceof Error ? e.message : String(e)}`,
+          });
+        }
+      } else if (pick === "Copy") {
+        await vscode.env.clipboard.writeText(msg);
+        this.post({ type: "status", text: "Commit message copied to clipboard" });
+      }
+      return;
+    }
+    if (trimmed === "/fix-errors" || trimmed === "/errors") {
+      const folder = vscode.workspace.workspaceFolders?.[0];
+      const lines: string[] = [];
+      let fileCount = 0;
+      for (const [uri, diags] of vscode.languages.getDiagnostics()) {
+        const errors = diags.filter((d) => d.severity === vscode.DiagnosticSeverity.Error);
+        if (!errors.length) continue;
+        fileCount++;
+        const rel = folder
+          ? path.relative(folder.uri.fsPath, uri.fsPath).replace(/\\/g, "/")
+          : uri.fsPath;
+        lines.push(`${rel}:`);
+        for (const d of errors) {
+          lines.push(`  Line ${d.range.start.line + 1}: ${d.message}`);
+        }
+      }
+      if (!lines.length) {
+        await this.streamAnswer("No errors found in the workspace. All good!");
+        return;
+      }
+      this.post({ type: "status", text: `Found errors in ${fileCount} file(s) — sending to agent…` });
+      // Inject into the agent loop as a regular message
+      return this._runLoop(`Fix all these VS Code errors:\n${lines.join("\n")}`);
     }
     if (trimmed === "/reset") {
       this.resetAgentHistory();
@@ -462,9 +748,15 @@ export class AgentController {
     }
 
     // ── Agent loop ─────────────────────────────────────────────────────
+    return this._runLoop(trimmed);
+  }
+
+  private async _runLoop(userText: string): Promise<void> {
     try {
-      const repoHint = `Workspace files (top level):\n${this.listDirSummary(".")}`;
-      let step = await this.askOllama(trimmed, repoHint);
+      const repoHint = this.listDirSummary(".", 2); // 3-level recursive tree
+      const fileHint = this.activeFileHint();
+      const extra = [repoHint, fileHint].filter(Boolean).join("\n\n");
+      let step = await this.askOllama(userText, extra);
 
       for (let depth = 0; depth < 15; depth++) {
         if (this._stopRequested) {
@@ -508,6 +800,48 @@ export class AgentController {
           continue;
         }
 
+        if (step.step_type === "git_diff") {
+          const args = safeGitDiffArgs(step.args);
+          this.post({ type: "status", text: `Running git diff ${args.join(" ")}…` });
+          let diffOutput: string;
+          try {
+            const root = this.workspaceRoot();
+            // execFileSync — no shell, so LLM-supplied args can never be
+            // interpreted as commands.
+            diffOutput = execFileSync("git", ["diff", ...args], {
+              cwd: root,
+              encoding: "utf8",
+              maxBuffer: 500_000,
+              timeout: 10_000,
+            }).trim();
+            if (!diffOutput) diffOutput = `(no changes found for: git diff ${args.join(" ")})`;
+          } catch (e) {
+            diffOutput = `git diff failed: ${e instanceof Error ? e.message : String(e)}`;
+          }
+          step = await this.askOllama("Here is the git diff output.", diffOutput.slice(0, 20_000));
+          continue;
+        }
+
+        if (step.step_type === "direct_answer") {
+          // Stream Claude's response straight to the user — no Ollama summarize round-trip.
+          let paths = step.contextPaths ? [...step.contextPaths] : [];
+          if (!paths.length && fs.existsSync(this.safePath("README.md"))) {
+            paths = ["README.md"];
+          }
+          let packed =
+            `[VS Code workspace]\n${this.workspaceLabel()}\n\n` +
+            step.claudePrompt;
+          if (paths.length) {
+            this.post({ type: "status", text: `Reading context for Claude (${paths.length} file(s))…` });
+            packed += "\n\n" + (await this.readContext(paths));
+          }
+          // suppressStreamEnd keeps the streaming bubble live so the assistant
+          // message below finalises it in-place (no duplicate bubble).
+          const claudeText = await this.callClaudeWithRotation(packed, { suppressStreamEnd: true });
+          this.post({ type: "assistant", text: claudeText });
+          return;
+        }
+
         if (step.step_type === "request_claude") {
           let paths = step.contextPaths ? [...step.contextPaths] : [];
           if (!paths.length && fs.existsSync(this.safePath("README.md"))) {
@@ -521,12 +855,27 @@ export class AgentController {
             this.post({ type: "status", text: `Reading context for Claude (${paths.length} file(s))…` });
             packed += "\n\n" + (await this.readContext(paths));
           }
-          const claudeText = await this.callClaudeWithRotation(packed);
-          step = await this.askOllama(
-            "Claude responded. Summarize for the user or emit apply_patch if code changes are needed.",
-            claudeText
+          // Stream Claude's full response live — keep bubble alive for finalization below
+          const claudeText = await this.callClaudeWithRotation(packed, { suppressStreamEnd: true });
+
+          // Ask Ollama only whether a patch is needed; it never needs to summarize
+          const followUp = await this.askOllama(
+            "Claude's full response was shown to the user. " +
+            "If it contains code that should be written to files, emit apply_patch. " +
+            'Otherwise emit exactly: {"step_type":"answer","text":""}',
+            claudeText.slice(0, 6000)
           );
-          continue;
+
+          if (followUp.step_type === "apply_patch") {
+            // Finalize the streaming bubble, then fall through to apply_patch handling
+            this.post({ type: "assistant", text: claudeText });
+            step = followUp;
+            continue;
+          }
+
+          // Claude's response IS the final answer — no Ollama summary needed
+          this.post({ type: "assistant", text: claudeText });
+          return;
         }
 
         if (step.step_type === "apply_patch") {
@@ -546,25 +895,32 @@ export class AgentController {
           }));
           this.post({ type: "patchPreview", notes: patchStep.notes, diffs });
 
+          // Decision is made in the in-chat patch card. A *non-modal* toast
+          // mirrors it so the choice is still reachable when the chat panel is
+          // hidden — a modal here would block the webview and make the card's
+          // own Apply/Cancel buttons unclickable.
           const choice = await new Promise<"Apply" | "Cancel">((resolve) => {
-            this._patchWaiter = resolve;
+            const settle = (c: "Apply" | "Cancel") => {
+              if (!this._patchWaiter) return; // already decided elsewhere
+              this._patchWaiter = undefined;
+              resolve(c);
+            };
+            this._patchWaiter = settle;
             void vscode.window
               .showInformationMessage(
-                `Apply ${patchStep.changes.length} file change(s)?${patchStep.notes ? `\n${patchStep.notes}` : ""}\n\n${preview}`,
-                { modal: true },
+                `Apply ${patchStep.changes.length} file change(s)?${patchStep.notes ? ` ${patchStep.notes}` : ""}`,
                 "Apply",
                 "Cancel"
               )
               .then((c) => {
-                if (this._patchWaiter) {
-                  resolve(c === "Apply" ? "Apply" : "Cancel");
-                  this._patchWaiter = undefined;
-                }
+                if (c) settle(c === "Apply" ? "Apply" : "Cancel");
               });
           });
 
           if (choice === "Apply") {
+            this.snapFiles(patchStep.changes);
             await this.applyChanges(patchStep.changes);
+            this.post({ type: "patchUndoAvailable" });
             this.post({
               type: "assistant",
               text: patchStep.notes || `Applied changes to:\n${preview}`,
@@ -585,6 +941,62 @@ export class AgentController {
     }
   }
 
+  /** Apply a code block from Claude's response to the currently open file. */
+  async applyCodeBlock(code: string): Promise<void> {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor || editor.document.uri.scheme !== "file") {
+      this.post({ type: "assistant", text: "Open the file you want to apply this code to, then click Apply again." });
+      return;
+    }
+    const folder = vscode.workspace.workspaceFolders?.[0];
+    const rel = folder
+      ? path.relative(folder.uri.fsPath, editor.document.uri.fsPath).replace(/\\/g, "/")
+      : editor.document.uri.fsPath;
+
+    const doc = editor.document;
+    const oldContent = doc.getText();
+    const hasSelection = !editor.selection.isEmpty;
+
+    // Replacing the whole file with a snippet is the classic way to lose work,
+    // so only a real selection applies silently.
+    let target: vscode.Range;
+    if (hasSelection) {
+      target = new vscode.Range(editor.selection.start, editor.selection.end);
+    } else {
+      const fileLines = doc.lineCount;
+      const codeLines = code.split("\n").length;
+      const pick = await vscode.window.showWarningMessage(
+        `Replace the ENTIRE contents of ${rel} (${fileLines} lines) with this ${codeLines}-line block?`,
+        { modal: true },
+        "Replace file"
+      );
+      if (pick !== "Replace file") {
+        this.post({
+          type: "status",
+          text: "Apply cancelled — select the lines to replace, then click Apply.",
+        });
+        return;
+      }
+      target = new vscode.Range(doc.positionAt(0), doc.positionAt(oldContent.length));
+    }
+
+    // Snapshot for undo
+    this._lastPatchSnapshot = [{ path: rel, content: oldContent, existed: true }];
+
+    const edit = new vscode.WorkspaceEdit();
+    edit.replace(doc.uri, target, code);
+    const ok = await vscode.workspace.applyEdit(edit);
+    if (ok) {
+      this.post({ type: "patchUndoAvailable" });
+      this.post({
+        type: "status",
+        text: hasSelection ? `Replaced selection in ${rel}` : `Replaced ${rel}`,
+      });
+    } else {
+      this.post({ type: "assistant", text: "Failed to apply — vscode.workspace.applyEdit returned false." });
+    }
+  }
+
   private buildChangeDiff(ch: PatchChange): string {
     try {
       const full = this.safePath(ch.path);
@@ -596,8 +1008,10 @@ export class AgentController {
         const lines = oldText.split("\n");
         const sorted = [...ch.hunks].sort((a, b) => b.startLine - a.startLine);
         for (const h of sorted) {
-          const start = Math.max(0, h.startLine - 1);
-          const end = Math.min(lines.length, h.endLine);
+          // Mirror the clamping in applyChanges() so the preview is faithful.
+          const lastIdx = Math.max(0, lines.length - 1);
+          const start = Math.min(Math.max(0, h.startLine - 1), lastIdx);
+          const end = Math.min(Math.max(start, h.endLine - 1), lastIdx) + 1;
           lines.splice(start, end - start, ...h.newLines);
         }
         newText = lines.join("\n");
@@ -609,27 +1023,173 @@ export class AgentController {
   }
 }
 
-function unifiedDiff(file: string, oldText: string, newText: string): string {
-  const a = oldText.split("\n");
-  const b = newText.split("\n");
-  const lines: string[] = [`--- a/${file}`, `+++ b/${file}`];
-  const max = Math.max(a.length, b.length);
-  let i = 0;
-  while (i < max) {
-    if (a[i] === b[i]) {
-      i++;
-      continue;
-    }
-    const start = i;
-    while (i < max && a[i] !== b[i]) i++;
-    lines.push(`@@ -${start + 1} +${start + 1} @@`);
-    for (let j = start; j < i; j++) {
-      if (j < a.length) lines.push(`-${a[j]}`);
-      if (j < b.length) lines.push(`+${b[j]}`);
+// Myers O(ND) diff — returns the shortest edit script between two line arrays.
+function myersDiff(
+  a: string[],
+  b: string[]
+): Array<{ type: "=" | "+" | "-"; text: string }> {
+  if (a.length === 0 && b.length === 0) return [];
+  if (a.length === 0) return b.map((t) => ({ type: "+" as const, text: t }));
+  if (b.length === 0) return a.map((t) => ({ type: "-" as const, text: t }));
+
+  const n = a.length;
+  const m = b.length;
+  const max = n + m;
+  const off = max; // v is indexed as v[k + off]
+  const v = new Array<number>(2 * max + 2).fill(0);
+  const history: number[][] = [];
+
+  outer: for (let d = 0; d <= max; d++) {
+    history.push([...v]);
+    for (let k = -d; k <= d; k += 2) {
+      // Choose whether to move down (insert) or right (delete)
+      let x: number;
+      if (k === -d || (k !== d && v[k - 1 + off] < v[k + 1 + off])) {
+        x = v[k + 1 + off]; // down: insert from b
+      } else {
+        x = v[k - 1 + off] + 1; // right: delete from a
+      }
+      let y = x - k;
+      // Extend along the diagonal (equal lines)
+      while (x < n && y < m && a[x] === b[y]) { x++; y++; }
+      v[k + off] = x;
+      if (x >= n && y >= m) { break outer; }
     }
   }
-  if (lines.length === 2) lines.push("@@ (no line changes detected) @@");
-  return lines.slice(0, 400).join("\n");
+  history.push([...v]); // final state after the solution diagonal
+
+  // Backtrack through history to reconstruct the edit script
+  const ops: Array<{ type: "=" | "+" | "-"; text: string }> = [];
+  let x = n, y = m;
+
+  for (let d = history.length - 2; d >= 0; d--) {
+    const vd = history[d];
+    const k = x - y;
+    // Same decision rule as forward pass
+    let prevK: number;
+    if (k === -d || (k !== d && vd[k - 1 + off] < vd[k + 1 + off])) {
+      prevK = k + 1; // came via insert
+    } else {
+      prevK = k - 1; // came via delete
+    }
+    const prevX = vd[prevK + off];
+    const prevY = prevX - prevK;
+
+    // Walk back along the snake (equal moves)
+    while (x > prevX && y > prevY) {
+      x--; y--;
+      ops.push({ type: "=", text: a[x] });
+    }
+    if (d > 0) {
+      if (x === prevX) {
+        y--;
+        ops.push({ type: "+", text: b[y] }); // insert from b
+      } else {
+        x--;
+        ops.push({ type: "-", text: a[x] }); // delete from a
+      }
+    }
+  }
+  return ops.reverse();
+}
+
+function unifiedDiff(file: string, oldText: string, newText: string): string {
+  // Cap input to avoid huge diffs in preview (they'd be truncated anyway)
+  const aRaw = oldText === "" ? [] : oldText.split("\n");
+  const bRaw = newText === "" ? [] : newText.split("\n");
+  const a = aRaw.slice(0, 1500);
+  const b = bRaw.slice(0, 1500);
+
+  const ops = myersDiff(a, b);
+  const CONTEXT = 3;
+  const result: string[] = [`--- a/${file}`, `+++ b/${file}`];
+
+  // Annotate each op with its 1-indexed line numbers in a and b
+  type Ann = { type: "=" | "+" | "-"; text: string; aLine: number; bLine: number };
+  const ann: Ann[] = [];
+  let aLine = 1, bLine = 1;
+  for (const op of ops) {
+    ann.push({ ...op, aLine, bLine });
+    if (op.type !== "+") aLine++;
+    if (op.type !== "-") bLine++;
+  }
+
+  if (ann.every((o) => o.type === "=")) {
+    result.push("@@ (no changes) @@");
+    return result.join("\n");
+  }
+
+  // Find indices of changed ops and group into hunks separated by >2*CONTEXT equal lines
+  const changedIdx = ann.map((o, i) => (o.type !== "=" ? i : -1)).filter((i) => i >= 0);
+  const groups: number[][] = [];
+  for (const ci of changedIdx) {
+    const last = groups[groups.length - 1];
+    if (last && ci - last[last.length - 1] <= 2 * CONTEXT) {
+      last.push(ci);
+    } else {
+      groups.push([ci]);
+    }
+  }
+
+  for (const group of groups) {
+    const lo = Math.max(0, group[0] - CONTEXT);
+    const hi = Math.min(ann.length - 1, group[group.length - 1] + CONTEXT);
+    const slice = ann.slice(lo, hi + 1);
+
+    const aStart = slice[0].aLine;
+    const bStart = slice[0].bLine;
+    const aCount = slice.filter((o) => o.type !== "+").length;
+    const bCount = slice.filter((o) => o.type !== "-").length;
+
+    result.push(`@@ -${aStart},${aCount} +${bStart},${bCount} @@`);
+    for (const op of slice) {
+      result.push((op.type === "=" ? " " : op.type) + op.text);
+    }
+  }
+
+  return result.slice(0, 600).join("\n");
+}
+
+/**
+ * Validate LLM-supplied `git diff` arguments against an allowlist.
+ *
+ * Even though we invoke git without a shell, an unconstrained argument list
+ * still reaches git itself — flags like `--output=` can write files. Only
+ * revision-ish tokens and a few known-safe flags are allowed.
+ *
+ * If the raw string contains shell metacharacters, refuse the whole payload
+ * and fall back to HEAD — otherwise tokens like `rm` look like short branch names.
+ */
+export function safeGitDiffArgs(raw?: string): string[] {
+  const FLAGS = new Set([
+    "--staged", "--cached", "--stat", "--name-only", "--name-status",
+    "--shortstat", "--numstat", "-w", "--ignore-all-space",
+  ]);
+  // Revisions: HEAD, HEAD~3, HEAD^, main, a1b2c3d, v1.2.0, feat/x, main...HEAD
+  const REV = /^[A-Za-z0-9][A-Za-z0-9._/-]*(\^+|~\d*)?(\.{2,3}[A-Za-z0-9][A-Za-z0-9._/-]*(\^+|~\d*)?)?$/;
+  const MAX_REVS = 2; // `git diff A B` is the widest legitimate form
+  const SHELL_META = /[;&|$\n\r`()<>]/;
+
+  const trimmed = (raw || "HEAD").trim();
+  if (!trimmed) return ["HEAD"];
+  // Contaminated input (injection / accidental paste) — don't try to salvage.
+  if (SHELL_META.test(trimmed)) return ["HEAD"];
+
+  const parts = trimmed.split(/\s+/).filter(Boolean);
+  const flags: string[] = [];
+  const revs: string[] = [];
+  for (const p of parts) {
+    if (FLAGS.has(p)) {
+      if (!flags.includes(p)) flags.push(p);
+    } else if (p.startsWith("-")) {
+      continue; // unknown flag
+    } else if (REV.test(p) && revs.length < MAX_REVS) {
+      revs.push(p);
+    }
+    // absolute paths, extra revs, junk — dropped
+  }
+  const out = [...flags, ...revs];
+  return out.length ? out : ["HEAD"];
 }
 
 function isSessionExpiredText(text: string): boolean {
