@@ -1,3 +1,4 @@
+import * as path from "path";
 import * as vscode from "vscode";
 import { AgentController, UiMessage } from "./agent/controller";
 import { initClaudeProfile, fetchProfileIds, resetClaudeBrowser } from "./agent/claude";
@@ -52,6 +53,10 @@ export class ChatHost {
           await this.controller.handleUserMessage(text);
         } catch (e) {
           await this.postAssistant(`Error: ${e instanceof Error ? e.message : e}`);
+        } finally {
+          // Guarantees the webview leaves the busy state even for commands that
+          // only emit `status` (e.g. /model, /profile, /stop).
+          this.webview.postMessage({ type: "done" });
         }
       } else if (msg?.type === "retryLast") {
         if (!this.lastUserMessage || this.lastUserMessage === "/reset") return;
@@ -61,6 +66,8 @@ export class ChatHost {
           await this.controller.handleUserMessage(this.lastUserMessage);
         } catch (e) {
           await this.postAssistant(`Error: ${e instanceof Error ? e.message : e}`);
+        } finally {
+          this.webview.postMessage({ type: "done" });
         }
       } else if (msg?.type === "stopAgent") {
         this.controller.stop();
@@ -82,6 +89,26 @@ export class ChatHost {
           return;
         }
         this.webview.postMessage({ type: "fillInput", text: `Fix this terminal error:\n\n\`\`\`\n${text}\n\`\`\`` });
+      } else if (msg?.type === "undoPatch") {
+        await this.controller?.undoLastPatch();
+      } else if (msg?.type === "restartProxy") {
+        startProxyTerminal(this.context);
+      } else if (msg?.type === "applyCodeBlock") {
+        await this.controller?.applyCodeBlock(String(msg.code || ""));
+      } else if (msg?.type === "exportChat") {
+        const content = String(msg.content || "");
+        const defaultUri = vscode.Uri.joinPath(
+          vscode.workspace.workspaceFolders?.[0]?.uri ?? vscode.Uri.file(""),
+          `claude-chat-${new Date().toISOString().slice(0, 10)}.md`
+        );
+        const saveUri = await vscode.window.showSaveDialog({
+          defaultUri,
+          filters: { Markdown: ["md"], "All Files": ["*"] },
+        });
+        if (saveUri) {
+          await vscode.workspace.fs.writeFile(saveUri, Buffer.from(content, "utf8"));
+          vscode.window.showInformationMessage(`Chat saved to ${path.basename(saveUri.fsPath)}`);
+        }
       } else if (msg?.type === "ready") {
         this.webview.postMessage({
           type: "init",
@@ -172,6 +199,10 @@ export class ChatHost {
       void vscode.window.showWarningMessage(
         `Claude session expired on profile "${msg.profileId}". Log in in the Playwright window if needed — auto-retrying shortly.`
       );
+      return;
+    }
+    if (msg.type === "patchUndoAvailable") {
+      this.webview.postMessage({ type: "patchUndoAvailable" });
       return;
     }
     if (msg.type === "assistant") {
