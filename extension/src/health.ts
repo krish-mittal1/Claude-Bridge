@@ -4,6 +4,7 @@ import { getOllamaConfig } from "./agent/ollama";
 export type HealthState = {
   proxy: { ok: boolean; ready: boolean; detail: string };
   ollama: { ok: boolean; detail: string };
+  selectors: { ok: boolean; detail: string };
 };
 
 export async function checkHealth(): Promise<HealthState> {
@@ -12,6 +13,7 @@ export async function checkHealth(): Promise<HealthState> {
 
   let proxy: HealthState["proxy"] = { ok: false, ready: false, detail: "unreachable" };
   let ollama: HealthState["ollama"] = { ok: false, detail: "unreachable" };
+  let selectors: HealthState["selectors"] = { ok: false, detail: "not checked" };
 
   try {
     const res = await fetch(`${proxyUrl}/health`, { signal: AbortSignal.timeout(3000) });
@@ -42,5 +44,23 @@ export async function checkHealth(): Promise<HealthState> {
     ollama.detail = String(e);
   }
 
-  return { proxy, ollama };
+  // Only probe selectors if the proxy is ready (browser must be running)
+  if (proxy.ready) {
+    try {
+      const res = await fetch(`${proxyUrl}/health/selectors`, { signal: AbortSignal.timeout(5000) });
+      if (res.ok) {
+        const j = (await res.json()) as { ok?: boolean; detail?: string };
+        selectors.ok = Boolean(j.ok);
+        selectors.detail = j.detail ?? (j.ok ? "ok" : "broken");
+      } else {
+        selectors.detail = `HTTP ${res.status}`;
+      }
+    } catch (e) {
+      selectors.detail = String(e);
+    }
+  } else {
+    selectors.detail = "proxy not ready";
+  }
+
+  return { proxy, ollama, selectors };
 }
