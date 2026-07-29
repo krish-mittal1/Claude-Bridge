@@ -10,6 +10,59 @@ import { maybeAutoStartProxy, captureActiveTerminalText, runOneClickSetup } from
 
 let chatProvider: ChatViewProvider | undefined;
 
+const FN_RE =
+  /^\s*(export\s+)?(default\s+)?(async\s+)?(function\s+\w+|class\s+\w+|const\s+\w+\s*=\s*(async\s+)?(?:function|\()|\bdef\s+\w+)/;
+
+const MAX_LENSES_PER_FILE = 50;
+
+class ClaudeCodeLensProvider implements vscode.CodeLensProvider, vscode.Disposable {
+  private readonly _onDidChange = new vscode.EventEmitter<void>();
+  readonly onDidChangeCodeLenses = this._onDidChange.event;
+  private readonly _disposables: vscode.Disposable[] = [];
+
+  constructor() {
+    // Re-evaluate when the setting is toggled so lenses appear/disappear at once.
+    this._disposables.push(
+      vscode.workspace.onDidChangeConfiguration((e) => {
+        if (e.affectsConfiguration("claudeBridge.enableCodeLens")) this._onDidChange.fire();
+      })
+    );
+  }
+
+  dispose(): void {
+    this._onDidChange.dispose();
+    for (const d of this._disposables) d.dispose();
+    this._disposables.length = 0;
+  }
+
+  provideCodeLenses(document: vscode.TextDocument): vscode.CodeLens[] {
+    const enabled = vscode.workspace
+      .getConfiguration("claudeBridge")
+      .get<boolean>("enableCodeLens", true);
+    if (!enabled) return [];
+
+    const folder = vscode.workspace.workspaceFolders?.[0];
+    const rel = folder
+      ? path.relative(folder.uri.fsPath, document.uri.fsPath).replace(/\\/g, "/")
+      : document.uri.fsPath;
+
+    const lenses: vscode.CodeLens[] = [];
+    for (let i = 0; i < document.lineCount && lenses.length < MAX_LENSES_PER_FILE; i++) {
+      const line = document.lineAt(i).text;
+      if (line.length > 200) continue; // minified / generated line
+      if (!FN_RE.test(line)) continue;
+      lenses.push(
+        new vscode.CodeLens(new vscode.Range(i, 0, i, 0), {
+          title: "⬡ Ask Claude",
+          command: "claudeBridge.askAboutFunction",
+          arguments: [rel, i + 1, line.trim()],
+        })
+      );
+    }
+    return lenses;
+  }
+}
+
 async function openAndSend(text: string): Promise<void> {
   await vscode.commands.executeCommand("workbench.view.extension.claudeBridge");
   await vscode.commands.executeCommand("claudeBridge.chatView.focus");
@@ -79,6 +132,48 @@ export function activate(context: vscode.ExtensionContext): void {
         await openAndSend(text.trim());
       }
     })
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand(
+      "claudeBridge.askAboutFunction",
+      async (rel?: string, line?: number, signature?: string) => {
+        // Invoked from a CodeLens with args, or from the Command Palette with
+        // none — in that case fall back to the symbol under the cursor.
+        if (!rel || !line) {
+          const editor = vscode.window.activeTextEditor;
+          if (!editor) {
+            vscode.window.showWarningMessage("Open a file and place the cursor on a function first.");
+            return;
+          }
+          const folder = vscode.workspace.workspaceFolders?.[0];
+          rel = folder
+            ? path.relative(folder.uri.fsPath, editor.document.uri.fsPath).replace(/\\/g, "/")
+            : editor.document.fileName;
+          line = editor.selection.active.line + 1;
+          signature = editor.document.lineAt(editor.selection.active.line).text.trim();
+        }
+        await openAndSend(
+          `In \`${rel}\` at line ${line}: \`${signature ?? ""}\`\n\n` +
+          `Explain what this does and suggest any improvements.`
+        );
+      }
+    )
+  );
+
+  const codeLensProvider = new ClaudeCodeLensProvider();
+  context.subscriptions.push(codeLensProvider);
+  context.subscriptions.push(
+    vscode.languages.registerCodeLensProvider(
+      [
+        { scheme: "file", language: "typescript" },
+        { scheme: "file", language: "javascript" },
+        { scheme: "file", language: "typescriptreact" },
+        { scheme: "file", language: "javascriptreact" },
+        { scheme: "file", language: "python" },
+      ],
+      codeLensProvider
+    )
   );
 
   context.subscriptions.push(
