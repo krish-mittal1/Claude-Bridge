@@ -20,6 +20,44 @@ export function resolveProxyRepoRoot(): string | undefined {
   return undefined;
 }
 
+/**
+ * Find the venv Python executable under a repo root.
+ * Respects the user-configured claudeBridge.proxyPythonPath if set and valid,
+ * otherwise auto-detects based on platform so macOS/Linux work without config.
+ */
+function resolveVenvPython(root: string): string {
+  const cfg = vscode.workspace.getConfiguration("claudeBridge");
+  const configured = cfg.get<string>("proxyPythonPath", "").trim();
+
+  if (configured) {
+    const abs = path.isAbsolute(configured) ? configured : path.join(root, configured);
+    if (fs.existsSync(abs)) return abs;
+  }
+
+  // Auto-detect: prefer the venv that setup scripts create
+  const candidates =
+    process.platform === "win32"
+      ? [
+          "venv311\\Scripts\\python.exe",
+          "venv\\Scripts\\python.exe",
+          ".venv\\Scripts\\python.exe",
+        ]
+      : [
+          "venv311/bin/python",
+          "venv311/bin/python3",
+          "venv/bin/python",
+          "venv/bin/python3",
+          ".venv/bin/python",
+        ];
+
+  for (const rel of candidates) {
+    const abs = path.join(root, rel);
+    if (fs.existsSync(abs)) return abs;
+  }
+
+  return process.platform === "win32" ? "python" : "python3";
+}
+
 export async function startProxyTerminal(_context?: vscode.ExtensionContext): Promise<void> {
   const root = resolveProxyRepoRoot();
   if (!root) {
@@ -28,15 +66,17 @@ export async function startProxyTerminal(_context?: vscode.ExtensionContext): Pr
     );
     return;
   }
-  const cfg = vscode.workspace.getConfiguration("claudeBridge");
-  const pythonRel = cfg.get<string>("proxyPythonPath", "venv311/Scripts/python.exe");
-  const python = path.isAbsolute(pythonRel) ? pythonRel : path.join(root, pythonRel);
+  const python = resolveVenvPython(root);
   const term = vscode.window.createTerminal({ name: "Claude Proxy", cwd: root });
   term.show();
-  term.sendText(`& "${python}" app.py`);
+  if (process.platform === "win32") {
+    term.sendText(`& "${python}" app.py`);
+  } else {
+    term.sendText(`"${python}" app.py`);
+  }
 }
 
-/** Run scripts/setup_windows.ps1 in a terminal (venv, Playwright, Ollama model, VSIX). */
+/** Run the platform-appropriate setup script in a terminal. */
 export async function runOneClickSetup(): Promise<void> {
   const root = resolveProxyRepoRoot();
   if (!root) {
@@ -45,16 +85,25 @@ export async function runOneClickSetup(): Promise<void> {
     );
     return;
   }
-  const setupPs1 = path.join(root, "scripts", "setup_windows.ps1");
-  if (!fs.existsSync(setupPs1)) {
-    vscode.window.showErrorMessage(`Setup script not found: ${setupPs1}`);
-    return;
-  }
   const term = vscode.window.createTerminal({ name: "Claude Bridge Setup", cwd: root });
   term.show();
-  term.sendText(
-    `powershell -NoProfile -ExecutionPolicy Bypass -File "${setupPs1}"`
-  );
+
+  if (process.platform === "win32") {
+    const setupPs1 = path.join(root, "scripts", "setup_windows.ps1");
+    if (!fs.existsSync(setupPs1)) {
+      vscode.window.showErrorMessage(`Setup script not found: ${setupPs1}`);
+      return;
+    }
+    term.sendText(`powershell -NoProfile -ExecutionPolicy Bypass -File "${setupPs1}"`);
+  } else {
+    const setupSh = path.join(root, "scripts", "setup.sh");
+    if (!fs.existsSync(setupSh)) {
+      vscode.window.showErrorMessage(`Setup script not found: ${setupSh}`);
+      return;
+    }
+    term.sendText(`bash "${setupSh}"`);
+  }
+
   vscode.window.showInformationMessage(
     "Running one-click setup in the terminal. Pulling qwen2.5-coder:7b may take several minutes."
   );
