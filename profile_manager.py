@@ -121,6 +121,14 @@ class ProfileManager:
         web = await self._get_or_create_session(profile_id)
         await web.reset_conversation()
 
+    async def probe_selectors(self, profile_id: str) -> dict:
+        """Test configured selectors on the live page for the given profile."""
+        profile_id = sanitize_profile_id(profile_id)
+        web = self._sessions.get(profile_id)
+        if not web:
+            return {"ok": False, "detail": "profile not initialised", "chat_input": None, "send_button": None}
+        return await web.probe_selectors()
+
     async def close_all(self) -> None:
         for web in self._sessions.values():
             await web.close()

@@ -730,6 +730,48 @@ class ClaudeWeb:
             print(f"Could not reset conversation: {exc}")
             self.is_ready = False
 
+    async def probe_selectors(self) -> dict:
+        """
+        Non-destructive check: try every configured selector and report which ones
+        match live elements on the current Claude.ai page.
+        """
+        if not self.page or not await self._page_alive():
+            return {"ok": False, "detail": "browser not running", "chat_input": None, "send_button": None}
+
+        results: dict = {"ok": False, "detail": "", "chat_input": None, "send_button": None, "matched": {}}
+
+        async def first_match(selectors: list[str], name: str) -> str | None:
+            for sel in selectors:
+                try:
+                    loc = self.page.locator(sel).last
+                    if await loc.count() > 0:
+                        results["matched"][name] = sel
+                        return sel
+                except Exception:
+                    continue
+            return None
+
+        chat_sel = await first_match(Config.SELECTORS["chat_input"], "chat_input")
+        send_sel = await first_match(Config.SELECTORS["send_button"], "send_button")
+
+        results["chat_input"] = chat_sel
+        results["send_button"] = send_sel
+
+        if chat_sel and send_sel:
+            results["ok"] = True
+            results["detail"] = "all critical selectors found"
+        elif chat_sel:
+            results["ok"] = False
+            results["detail"] = "send_button selector broken — check config.py"
+        elif send_sel:
+            results["ok"] = False
+            results["detail"] = "chat_input selector broken — check config.py"
+        else:
+            results["ok"] = False
+            results["detail"] = "no selectors matched — Claude.ai UI may have changed"
+
+        return results
+
     async def close(self) -> None:
         try:
             if self.browser:

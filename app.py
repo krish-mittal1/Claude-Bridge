@@ -207,7 +207,31 @@ async def health():
             ready = await manager.get_ready(Config.DEFAULT_PROFILE_ID)
         except Exception:
             pass
-    return {"status": "healthy" if ready else "degraded", "ready": ready}
+    return {
+        "status": "healthy" if ready else "degraded",
+        "ready": ready,
+    }
+
+
+@app.get("/health/selectors")
+async def health_selectors():
+    """
+    Probe whether the configured CSS/ARIA selectors still match the live Claude.ai DOM.
+    Use this to detect when the Claude.ai UI has changed and broken the proxy.
+    """
+    if not manager:
+        return JSONResponse(
+            status_code=503,
+            content={"ok": False, "detail": "manager not started"},
+        )
+    try:
+        result = await manager.probe_selectors(Config.DEFAULT_PROFILE_ID)
+        return result
+    except Exception as exc:
+        return JSONResponse(
+            status_code=500,
+            content={"ok": False, "detail": str(exc)},
+        )
 
 
 @app.get("/profiles")
@@ -282,8 +306,6 @@ async def chat_completion(
     request: Request,
     x_claude_profile: Optional[str] = Header(default=None, alias="X-Claude-Profile"),
 ):
-    if not manager:
-        return unavailable_response("Browser manager not started")
     try:
         body = await request.json()
         messages = body.get("messages", [])
@@ -297,6 +319,9 @@ async def chat_completion(
         prompt = format_messages_for_claude(messages)
         if not prompt:
             return JSONResponse(status_code=400, content={"error": "No user message"})
+
+        if not manager:
+            return unavailable_response("Browser manager not started")
 
         # Ensure a browser session exists for this profile (health checks never launch).
         await manager.init_profile(profile_id, wait_for_login=False)
@@ -326,7 +351,6 @@ async def chat_completion(
                 try:
                     async for delta in manager.stream_message(profile_id, prompt):
                         if delta.startswith("Error:") and not full:
-                            # Surface as error content; clients should treat Session expired specially
                             yield _sse_chunk({"content": delta}, model=model)
                             yield _sse_chunk({}, finish=True, model=model)
                             yield "data: [DONE]\n\n"
