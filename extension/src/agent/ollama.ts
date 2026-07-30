@@ -11,7 +11,10 @@ function mapNetworkError(e: unknown): never {
   ) {
     throw new Error(`Ollama is not running. Start it with:\n  ollama serve`);
   }
-  if (msg.includes("TimeoutError") || msg.includes("AbortError")) {
+  if (msg.includes("TimeoutError") || msg.includes("AbortError") || msg.includes("aborted")) {
+    if (msg.includes("AbortError") || msg.includes("aborted") || msg.includes("Stopped")) {
+      throw new Error("Stopped by user");
+    }
     throw new Error(
       `Ollama timed out (90 s). The model may be overloaded or the context too large.`
     );
@@ -19,11 +22,19 @@ function mapNetworkError(e: unknown): never {
   throw e instanceof Error ? e : new Error(String(e));
 }
 
+export type OllamaCallOpts = {
+  formatJson?: boolean;
+  signal?: AbortSignal;
+  /** Cap generation length — keep small for the router. */
+  numPredict?: number;
+  temperature?: number;
+};
+
 export async function ollamaChat(
   baseUrl: string,
   model: string,
   messages: { role: string; content: string }[],
-  opts?: { formatJson?: boolean }
+  opts?: OllamaCallOpts
 ): Promise<string> {
   const url = `${baseUrl.replace(/\/$/, "")}/api/chat`;
   let res: Response;
@@ -36,8 +47,12 @@ export async function ollamaChat(
         messages,
         stream: false,
         ...(opts?.formatJson === false ? {} : { format: "json" }),
+        options: {
+          temperature: opts?.temperature ?? 0.1,
+          num_predict: opts?.numPredict ?? 256,
+        },
       }),
-      signal: AbortSignal.timeout(90_000),
+      signal: opts?.signal ?? AbortSignal.timeout(90_000),
     });
   } catch (e: unknown) {
     mapNetworkError(e);
@@ -55,7 +70,7 @@ export async function* ollamaChatStream(
   baseUrl: string,
   model: string,
   messages: { role: string; content: string }[],
-  opts?: { formatJson?: boolean; signal?: AbortSignal }
+  opts?: OllamaCallOpts
 ): AsyncGenerator<string, string, unknown> {
   const url = `${baseUrl.replace(/\/$/, "")}/api/chat`;
   let res: Response;
@@ -68,6 +83,11 @@ export async function* ollamaChatStream(
         messages,
         stream: true,
         ...(opts?.formatJson === false ? {} : { format: "json" }),
+        options: {
+          temperature: opts?.temperature ?? 0.1,
+          // Router should emit one tiny JSON object — long gens are the main lag.
+          num_predict: opts?.numPredict ?? (opts?.formatJson === false ? 512 : 220),
+        },
       }),
       signal: opts?.signal ?? AbortSignal.timeout(90_000),
     });
@@ -123,6 +143,6 @@ export function getOllamaConfig(): { baseUrl: string; model: string } {
   const cfg = vscode.workspace.getConfiguration("claudeBridge");
   return {
     baseUrl: cfg.get<string>("ollamaUrl", "http://127.0.0.1:11434"),
-    model: cfg.get<string>("ollamaModel", "qwen2.5-coder:7b"),
+    model: cfg.get<string>("ollamaModel", "qwen2.5-coder:3b"),
   };
 }
