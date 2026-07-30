@@ -734,6 +734,9 @@ class ClaudeWeb:
         """
         Non-destructive check: try every configured selector and report which ones
         match live elements on the current Claude.ai page.
+
+        Claude often hides the send control until the composer has text, so we
+        type a temporary space before probing send_button, then clear it.
         """
         if not self.page or not await self._page_alive():
             return {"ok": False, "detail": "browser not running", "chat_input": None, "send_button": None}
@@ -752,7 +755,24 @@ class ClaudeWeb:
             return None
 
         chat_sel = await first_match(Config.SELECTORS["chat_input"], "chat_input")
+
+        typed = False
+        if chat_sel:
+            try:
+                box = self.page.locator(chat_sel).last
+                await box.click(timeout=2000)
+                await self.page.keyboard.type(" ")
+                typed = True
+            except Exception:
+                pass
+
         send_sel = await first_match(Config.SELECTORS["send_button"], "send_button")
+
+        if typed:
+            try:
+                await self.page.keyboard.press("Backspace")
+            except Exception:
+                pass
 
         results["chat_input"] = chat_sel
         results["send_button"] = send_sel

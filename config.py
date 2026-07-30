@@ -65,9 +65,16 @@ class Config:
         "send_button": [
             'button[aria-label="Send Message"]',
             'button[aria-label="Send message"]',
+            'button[aria-label*="Send Message" i]',
+            'button[aria-label*="Send message" i]',
             'button[aria-label*="Send" i]',
             'button[data-testid="send-button"]',
+            'button[data-testid*="send" i]',
             'button[type="submit"]',
+            # Newer Claude UI: icon-only control next to the composer
+            'fieldset button:has(svg)',
+            'form button:has(svg)',
+            '[class*="composer"] button:has(svg)',
         ],
         "stop_button": [
             'button[aria-label*="Stop" i]',
