@@ -4,6 +4,7 @@ import * as path from "path";
 import * as vscode from "vscode";
 import { getOllamaConfig, ollamaChatStream } from "./ollama";
 import {
+  AGENT_PLANNING_HINT,
   AGENT_SYSTEM_PROMPT,
   AgentStep,
   CONTEXT_CHAR_BUDGET,
@@ -11,6 +12,7 @@ import {
   parseAgentStep,
 } from "./schema";
 import { findSymbols, formatSymbolHits } from "../symbols";
+import { extractMentionedPaths, wantsActiveFile, needsRouterThinking, extractTopicKeywords } from "./paths";
 
 const SKIP_DIRS = new Set([
   "node_modules",
@@ -53,11 +55,15 @@ export type UiMessage =
 
 export class AgentController {
   private ollamaHistory: { role: string; content: string }[] = [];
+  /** Recent Claude replies — used to find files Claude asked for. */
+  private recentClaudeReplies: string[] = [];
   private profileIndex = 0;
   private activeModel: string;
   private _stopRequested = false;
+  private _abort: AbortController | undefined;
   private _patchWaiter: ((choice: "Apply" | "Cancel") => void) | undefined;
   private _lastPatchSnapshot: { path: string; content: string; existed: boolean }[] = [];
+  private _loopRunning = false;
 
   constructor(private readonly post: (msg: UiMessage) => void) {
     this.activeModel = getOllamaConfig().model;
@@ -78,9 +84,23 @@ export class AgentController {
     this.post({ type: "contextUsage", ...this.historyUsage() });
   }
 
-  /** Request the agent loop to stop after the current step completes. */
+  /** Request the agent loop to stop immediately (aborts in-flight fetches). */
   stop(): void {
     this._stopRequested = true;
+    this._abort?.abort();
+    // Unblock any in-chat patch approval wait.
+    this._patchWaiter?.("Cancel");
+    this._patchWaiter = undefined;
+  }
+
+  /** Combine the turn-level abort with a per-call timeout. */
+  private signalWithTimeout(timeoutMs: number): AbortSignal {
+    if (!this._abort) this._abort = new AbortController();
+    const user = this._abort.signal;
+    if (typeof AbortSignal.any === "function" && typeof AbortSignal.timeout === "function") {
+      return AbortSignal.any([user, AbortSignal.timeout(timeoutMs)]);
+    }
+    return user;
   }
 
   /** Snapshot file contents before a patch so it can be undone. */
@@ -125,6 +145,7 @@ export class AgentController {
 
   resetAgentHistory(): void {
     this.ollamaHistory = [];
+    this.recentClaudeReplies = [];
   }
 
   /**
@@ -154,7 +175,7 @@ export class AgentController {
               oldest.map((m) => `${m.role}: ${m.content.slice(0, 500)}`).join("\n---\n"),
           },
         ],
-        { formatJson: false }
+        { formatJson: false, signal: this.signalWithTimeout(60_000) }
       )) {
         if (this._stopRequested) break;
         summary += delta;
@@ -231,7 +252,11 @@ export class AgentController {
   private safePath(rel: string): string {
     const root = path.resolve(this.workspaceRoot());
     const full = path.resolve(root, rel);
-    if (!full.startsWith(root + path.sep) && full !== root) {
+    // Windows paths can differ only by drive-letter case (C:\ vs c:\).
+    const rootKey = process.platform === "win32" ? root.toLowerCase() : root;
+    const fullKey = process.platform === "win32" ? full.toLowerCase() : full;
+    const sep = path.sep;
+    if (!fullKey.startsWith(rootKey + sep) && fullKey !== rootKey) {
       throw new Error(`Path escapes workspace: ${rel}`);
     }
     return full;
@@ -302,14 +327,183 @@ export class AgentController {
     return header + lines.slice(0, 200).join("\n");
   }
 
-  private activeFileHint(): string {
+  private activeRelPath(): string {
     const editor = vscode.window.activeTextEditor;
     if (!editor || editor.document.uri.scheme !== "file") return "";
     const folder = vscode.workspace.workspaceFolders?.[0];
     if (!folder) return "";
-    const rel = path.relative(folder.uri.fsPath, editor.document.uri.fsPath).replace(/\\/g, "/");
+    return path.relative(folder.uri.fsPath, editor.document.uri.fsPath).replace(/\\/g, "/");
+  }
+
+  private activeFileHint(): string {
+    const rel = this.activeRelPath();
+    if (!rel) return "";
+    const editor = vscode.window.activeTextEditor!;
     const line = editor.selection.active.line + 1;
     return `Currently open in editor: ${rel} (cursor at line ${line})`;
+  }
+
+  /**
+   * Pick workspace files to attach for a fast Claude turn.
+   * Prefers paths mentioned in the message (e.g. main.py), then the active
+   * editor when asked about "this file", else README for project overview.
+   */
+  private resolveContextPaths(userText: string): string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const add = (rel: string) => {
+      const n = rel.replace(/\\/g, "/");
+      const key = n.toLowerCase();
+      if (!n || seen.has(key)) return;
+      try {
+        const full = this.safePath(n);
+        if (!fs.existsSync(full) || !fs.statSync(full).isFile()) return;
+      } catch {
+        return;
+      }
+      seen.add(key);
+      out.push(n);
+    };
+
+    for (const mention of extractMentionedPaths(userText)) {
+      const hit = this.resolveWorkspaceFile(mention);
+      if (hit) add(hit);
+    }
+
+    if (wantsActiveFile(userText)) {
+      const active = this.activeRelPath();
+      if (active) add(active);
+    }
+
+    if (out.length) return out.slice(0, 8);
+
+    if (fs.existsSync(this.safePath("README.md"))) return ["README.md"];
+    return [];
+  }
+
+  /** Resolve a mention to a workspace-relative path (exact, then basename search). */
+  private resolveWorkspaceFile(mention: string): string | null {
+    const rel = mention.replace(/\\/g, "/");
+    try {
+      const full = this.safePath(rel);
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) return rel;
+    } catch {
+      /* not a valid relative path */
+    }
+
+    const base = path.basename(rel).toLowerCase();
+    if (!base || base === "." || base === "..") return null;
+
+    const root = this.workspaceRoot();
+    const hits: string[] = [];
+    const walk = (dir: string, depth: number) => {
+      if (depth > 10 || hits.length >= 8) return;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        if (hits.length >= 8) break;
+        if (SKIP_DIRS.has(ent.name)) continue;
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) {
+          walk(full, depth + 1);
+        } else if (ent.isFile() && ent.name.toLowerCase() === base) {
+          hits.push(path.relative(root, full).replace(/\\/g, "/"));
+        }
+      }
+    };
+    walk(root, 0);
+    if (!hits.length) return null;
+    // Prefer shorter / shallower paths (e.g. backend/main.py over nested copies)
+    hits.sort((a, b) => a.split("/").length - b.split("/").length || a.length - b.length);
+    return hits[0];
+  }
+
+  /**
+   * Pick likely source files. Optional keywords (e.g. websocket) heavily boost matches.
+   */
+  private gatherLikelySourceFiles(maxFiles = 12, keywords: string[] = []): string[] {
+    const root = this.workspaceRoot();
+    const SOURCE_EXT = new Set([".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".java"]);
+    const scored: { rel: string; score: number; size: number }[] = [];
+    const kws = keywords.map((k) => k.toLowerCase()).filter(Boolean);
+
+    const walk = (dir: string, depth: number) => {
+      if (depth > 7 || scored.length >= 120) return;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        if (SKIP_DIRS.has(ent.name)) continue;
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) {
+          walk(full, depth + 1);
+          continue;
+        }
+        if (!ent.isFile()) continue;
+        const ext = path.extname(ent.name).toLowerCase();
+        if (!SOURCE_EXT.has(ext)) continue;
+        if (/^(readme|license|changelog)/i.test(ent.name)) continue;
+        let size = 0;
+        try {
+          size = fs.statSync(full).size;
+        } catch {
+          continue;
+        }
+        if (size <= 0 || size > 100_000) continue;
+        const rel = path.relative(root, full).replace(/\\/g, "/");
+        const low = rel.toLowerCase();
+        let score = 10 - depth;
+        if (/(^|\/)(backend|src|app|server|api|core|services|workers|websocket|websockets)\//.test(low)) {
+          score += 20;
+        }
+        if (/(^|\/)(main|app|auth|api|router|server|index|manager|handlers?)\./.test(low)) score += 15;
+        for (const kw of kws) {
+          if (low.includes(kw)) score += 45;
+        }
+        if (/(test|spec|__tests__|node_modules)/i.test(low)) score -= 25;
+        scored.push({ rel, score, size });
+      }
+    };
+    walk(root, 0);
+    scored.sort((a, b) => b.score - a.score || a.size - b.size);
+
+    const out: string[] = [];
+    let bytes = 0;
+    for (const s of scored) {
+      if (out.length >= maxFiles) break;
+      if (bytes + s.size > 280_000) continue;
+      out.push(s.rel);
+      bytes += s.size;
+    }
+    return out;
+  }
+
+  /** Paths Claude previously asked for (from recent replies). */
+  private pathsFromRecentClaudeAsks(): string[] {
+    const blob = this.recentClaudeReplies.join("\n");
+    if (!blob.trim()) return [];
+    const out: string[] = [];
+    for (const mention of extractMentionedPaths(blob)) {
+      const hit = this.resolveWorkspaceFile(mention);
+      if (hit) out.push(hit);
+    }
+    return out;
+  }
+
+  private rememberClaudeReply(text: string): void {
+    const t = (text || "").trim();
+    if (!t) return;
+    this.recentClaudeReplies.push(t.slice(0, 12_000));
+    if (this.recentClaudeReplies.length > 4) {
+      this.recentClaudeReplies = this.recentClaudeReplies.slice(-4);
+    }
   }
 
   /**
@@ -379,7 +573,11 @@ export class AgentController {
     return results.length > 0 ? results.join("\n") : "(no matches found)";
   }
 
-  private async askOllama(userText: string, extra?: string): Promise<AgentStep> {
+  private async askOllama(
+    userText: string,
+    extra?: string,
+    opts?: { numPredict?: number; thinkMs?: number }
+  ): Promise<AgentStep> {
     const { baseUrl } = getOllamaConfig();
     if (this.ollamaHistory.length === 0) {
       this.ollamaHistory.push({ role: "system", content: AGENT_SYSTEM_PROMPT });
@@ -397,19 +595,25 @@ export class AgentController {
     this.ollamaHistory.push({ role: "user", content });
     this.emitContextUsage();
     let lastErr = "";
+    const numPredict = opts?.numPredict ?? 220;
+    const timeoutMs = opts?.thinkMs ?? 60_000;
     for (let attempt = 0; attempt < 3; attempt++) {
       if (this._stopRequested) throw new Error("Stopped by user");
       let raw = "";
       let lastStatus = 0;
       try {
-        for await (const delta of ollamaChatStream(baseUrl, this.activeModel, this.ollamaHistory)) {
+        for await (const delta of ollamaChatStream(baseUrl, this.activeModel, this.ollamaHistory, {
+          signal: this.signalWithTimeout(timeoutMs),
+          numPredict,
+          temperature: 0.15,
+        })) {
           if (this._stopRequested) break;
           raw += delta;
-          if (raw.length - lastStatus >= 240) {
+          if (raw.length - lastStatus >= 160) {
             lastStatus = raw.length;
             this.post({
               type: "status",
-              text: `Ollama generating… (${raw.length} chars)`,
+              text: `Thinking… (${raw.length} chars)`,
             });
           }
         }
@@ -431,7 +635,7 @@ export class AgentController {
           this.ollamaHistory.push({
             role: "user",
             content:
-              'Your last reply was not valid JSON. Reply with ONLY JSON like: {"step_type":"list_dir","dir":"."} or {"step_type":"answer","text":"..."} or {"step_type":"request_context","paths":["README.md"]}',
+              'Your last reply was not valid JSON. Reply with ONLY JSON like: {"step_type":"direct_answer","claudePrompt":"...","contextPaths":["backend/main.py"]} or {"step_type":"request_context","paths":["backend/websocket/manager.py"]}',
           });
         }
       }
@@ -481,7 +685,9 @@ export class AgentController {
         this.post({ type: "status", text: `Calling Claude (profile: ${profileId})…` });
         try {
           let full = "";
-          for await (const delta of claudeStream(prompt, profileId)) {
+          for await (const delta of claudeStream(prompt, profileId, {
+            signal: this.signalWithTimeout(120_000),
+          })) {
             if (this._stopRequested) break;
             this.post({ type: "stream", delta });
             full += delta;
@@ -491,6 +697,10 @@ export class AgentController {
           if (this._stopRequested) {
             this.post({ type: "streamEnd" });
             throw new Error("Stopped by user");
+          }
+          if (!full.trim()) {
+            this.post({ type: "streamEnd" });
+            throw new Error("Claude returned an empty reply — press Stop, wait a second, then try again (or /reset).");
           }
           if (isSessionExpiredText(full)) {
             throw Object.assign(new Error(full || "Claude session expired"), {
@@ -603,8 +813,25 @@ export class AgentController {
     const trimmed = text.trim();
     if (!trimmed) return;
 
-    this._stopRequested = false;
+    if (this._loopRunning) {
+      this.post({
+        type: "status",
+        text: "Still finishing the previous turn — press Stop, or wait a moment.",
+      });
+      return;
+    }
 
+    this._stopRequested = false;
+    this._abort = new AbortController();
+    this._loopRunning = true;
+    try {
+      await this._handleUserMessageInner(trimmed);
+    } finally {
+      this._loopRunning = false;
+    }
+  }
+
+  private async _handleUserMessageInner(trimmed: string): Promise<void> {
     // ── Slash commands ─────────────────────────────────────────────────
     if (trimmed === "/help") {
       await this.streamAnswer(
@@ -612,7 +839,7 @@ export class AgentController {
         `\`/help\` — show this message\n` +
         `\`/reset\` — clear conversation and start fresh\n` +
         `\`/stop\` — interrupt the current agent loop\n` +
-        `\`/model <name>\` — switch Ollama model (e.g. \`/model qwen2.5-coder:7b\`)\n` +
+        `\`/model <name>\` — switch Ollama model (e.g. \`/model qwen2.5-coder:3b\`)\n` +
         `\`/profile <id>\` — switch Claude account profile\n` +
         `\`/status\` — show proxy, Ollama, and context health\n` +
         `\`/commit\` — generate a commit message from staged changes\n` +
@@ -753,12 +980,85 @@ export class AgentController {
 
   private async _runLoop(userText: string): Promise<void> {
     try {
-      const repoHint = this.listDirSummary(".", 2); // 3-level recursive tree
-      const fileHint = this.activeFileHint();
-      const extra = [repoHint, fileHint].filter(Boolean).join("\n\n");
-      let step = await this.askOllama(userText, extra);
+      const trivial = isTrivialChat(userText);
+      const cfg = vscode.workspace.getConfiguration("claudeBridge");
+      const fastClaude = cfg.get<boolean>("fastClaudeRoute", false);
+      const needsThink = needsRouterThinking(userText);
+      const wantsEdits = wantsLocalEdits(userText);
 
-      for (let depth = 0; depth < 15; depth++) {
+      // Fast path only for simple Q&A when explicitly enabled — never for explore/edit.
+      if (!trivial && fastClaude && !wantsEdits && !needsThink) {
+        const paths = this.resolveContextPaths(userText);
+        this.post({
+          type: "status",
+          text: paths.length
+            ? `Reading ${paths.join(", ")} for Claude…`
+            : "Sending to Claude…",
+        });
+        let packed =
+          `[VS Code workspace]\n${this.workspaceLabel()}\n\n` +
+          `The files below (if any) are already attached from the local workspace. ` +
+          `Use them to answer — do not ask the user to paste files. Do not suggest Claude Code.\n\n` +
+          userText;
+        if (paths.length) {
+          packed += "\n\n" + (await this.readContext(paths));
+        }
+        const claudeText = await this.callClaudeWithRotation(packed, { suppressStreamEnd: true });
+        this.rememberClaudeReply(claudeText);
+        this.post({ type: "assistant", text: claudeText });
+        return;
+      }
+
+      // ── Local agent loop (Ollama plans; Claude does heavy work) ─────────
+      const keywords = extractTopicKeywords(userText);
+      const fileHint = trivial ? "" : this.activeFileHint();
+      const deep = !trivial && (needsThink || wantsEdits);
+      const maxDepth = deep ? 12 : trivial ? 3 : 8;
+      const askOpts = deep
+        ? { numPredict: 480, thinkMs: 180_000 }
+        : trivial
+          ? { numPredict: 80, thinkMs: 45_000 }
+          : { numPredict: 280, thinkMs: 90_000 };
+
+      let extra: string;
+      if (trivial) {
+        extra = "Greeting/chitchat → step_type answer only. One short sentence.";
+      } else if (deep) {
+        const candidates = this.gatherLikelySourceFiles(18, keywords);
+        const asked = this.pathsFromRecentClaudeAsks();
+        const mentioned = extractMentionedPaths(userText)
+          .map((m) => this.resolveWorkspaceFile(m))
+          .filter((p): p is string => Boolean(p));
+        const tree = this.listDirSummary(".", 2);
+        extra = [
+          AGENT_PLANNING_HINT,
+          fileHint ? `Active editor:\n${fileHint}` : "",
+          mentioned.length ? `Paths mentioned by user:\n${mentioned.join("\n")}` : "",
+          asked.length ? `Files Claude recently asked for:\n${asked.join("\n")}` : "",
+          `Candidate source files:\n${candidates.join("\n") || "(none)"}`,
+          `Project tree:\n${tree}`,
+          `Workspace: ${this.workspaceLabel()}`,
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+      } else {
+        extra = [
+          "Plan then act. Prefer direct_answer to Claude with concrete contextPaths.",
+          fileHint ? `Active editor:\n${fileHint}` : "",
+          `Workspace: ${this.workspaceLabel()}`,
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+      }
+
+      this.post({
+        type: "status",
+        text: trivial ? "Replying…" : deep ? "Agent thinking (planning files)…" : "Agent routing…",
+      });
+      let step = await this.askOllama(userText, extra, askOpts);
+      let exploreCount = 0;
+
+      for (let depth = 0; depth < maxDepth; depth++) {
         if (this._stopRequested) {
           this.post({ type: "status", text: "Stopped by user." });
           return;
@@ -770,44 +1070,66 @@ export class AgentController {
         }
 
         if (step.step_type === "request_context") {
+          exploreCount++;
           this.post({ type: "status", text: `Reading ${step.paths.length} file(s)…` });
           const ctx = await this.readContext(step.paths);
-          step = await this.askOllama("Here is the requested context.", ctx);
+          const nudge =
+            exploreCount >= (deep ? 2 : 3)
+              ? "Enough context. Emit direct_answer NOW with concrete contextPaths + a sharp claudePrompt."
+              : "Context loaded. Gather more only if needed, else direct_answer to Claude.";
+          this.post({ type: "status", text: "Agent deciding next step…" });
+          step = await this.askOllama(nudge, ctx.slice(0, 10_000), askOpts);
           continue;
         }
 
         if (step.step_type === "search_workspace") {
+          exploreCount++;
           this.post({
             type: "status",
             text: `Searching for "${step.query}"${step.includePattern ? ` in ${step.includePattern}` : ""}…`,
           });
           const results = this.searchWorkspace(step.query, step.includePattern);
-          step = await this.askOllama("Here are the search results.", results);
+          const nudge =
+            exploreCount >= (deep ? 2 : 3)
+              ? "Search done. Emit direct_answer with the best matching paths in contextPaths."
+              : "Here are the search results. Continue or direct_answer.";
+          step = await this.askOllama(nudge, results, askOpts);
           continue;
         }
 
         if (step.step_type === "list_dir") {
+          exploreCount++;
           this.post({ type: "status", text: `Listing directory: ${step.dir}` });
-          const listing = this.listDirSummary(step.dir);
-          step = await this.askOllama("Here is the directory listing.", listing);
+          const listing = this.listDirSummary(step.dir, 1);
+          const nudge =
+            exploreCount >= (deep ? 2 : 3)
+              ? "Listing done. Pick real file paths and emit direct_answer."
+              : "Here is the directory listing. Continue or direct_answer.";
+          step = await this.askOllama(nudge, listing, askOpts);
           continue;
         }
 
         if (step.step_type === "find_symbol") {
+          exploreCount++;
           this.post({ type: "status", text: `Looking up symbol "${step.query}"…` });
           const hits = findSymbols(step.query);
-          step = await this.askOllama("Here are the symbol matches.", formatSymbolHits(hits));
+          step = await this.askOllama(
+            exploreCount >= 2
+              ? "Symbol lookup done. Emit direct_answer with those file paths."
+              : "Here are the symbol matches.",
+            formatSymbolHits(hits),
+            askOpts
+          );
           continue;
         }
 
         if (step.step_type === "git_diff") {
+          exploreCount++;
           const args = safeGitDiffArgs(step.args);
           this.post({ type: "status", text: `Running git diff ${args.join(" ")}…` });
           let diffOutput: string;
           try {
             const root = this.workspaceRoot();
-            // execFileSync — no shell, so LLM-supplied args can never be
-            // interpreted as commands.
             diffOutput = execFileSync("git", ["diff", ...args], {
               cwd: root,
               encoding: "utf8",
@@ -818,62 +1140,35 @@ export class AgentController {
           } catch (e) {
             diffOutput = `git diff failed: ${e instanceof Error ? e.message : String(e)}`;
           }
-          step = await this.askOllama("Here is the git diff output.", diffOutput.slice(0, 20_000));
+          step = await this.askOllama(
+            "Here is the git diff. Prefer direct_answer summarizing/fixing with relevant paths.",
+            diffOutput.slice(0, 20_000),
+            askOpts
+          );
           continue;
         }
 
-        if (step.step_type === "direct_answer") {
-          // Stream Claude's response straight to the user — no Ollama summarize round-trip.
-          let paths = step.contextPaths ? [...step.contextPaths] : [];
-          if (!paths.length && fs.existsSync(this.safePath("README.md"))) {
-            paths = ["README.md"];
-          }
+        if (step.step_type === "direct_answer" || step.step_type === "request_claude") {
+          const paths = this.enrichClaudePaths(step.contextPaths || [], userText, keywords);
+          const prompt =
+            step.claudePrompt.trim() ||
+            userText;
           let packed =
             `[VS Code workspace]\n${this.workspaceLabel()}\n\n` +
-            step.claudePrompt;
+            `Local agent brief (follow this; files are attached):\n${prompt}\n\n` +
+            `IMPORTANT: Source files below ARE attached. Do NOT ask the user to paste files. ` +
+            `Do NOT suggest Claude Code. If you need more files, name exact repo-relative paths.`;
           if (paths.length) {
-            this.post({ type: "status", text: `Reading context for Claude (${paths.length} file(s))…` });
+            this.post({
+              type: "status",
+              text: `Sending ${paths.length} file(s) to Claude: ${paths.slice(0, 6).join(", ")}${paths.length > 6 ? "…" : ""}`,
+            });
             packed += "\n\n" + (await this.readContext(paths));
+          } else {
+            this.post({ type: "status", text: "Sending to Claude (no extra files)…" });
           }
-          // suppressStreamEnd keeps the streaming bubble live so the assistant
-          // message below finalises it in-place (no duplicate bubble).
           const claudeText = await this.callClaudeWithRotation(packed, { suppressStreamEnd: true });
-          this.post({ type: "assistant", text: claudeText });
-          return;
-        }
-
-        if (step.step_type === "request_claude") {
-          let paths = step.contextPaths ? [...step.contextPaths] : [];
-          if (!paths.length && fs.existsSync(this.safePath("README.md"))) {
-            paths = ["README.md"];
-          }
-          let packed =
-            `[VS Code workspace]\n${this.workspaceLabel()}\n` +
-            `(Claude browser keeps this thread until /reset — continue prior context when relevant.)\n\n` +
-            step.claudePrompt;
-          if (paths.length) {
-            this.post({ type: "status", text: `Reading context for Claude (${paths.length} file(s))…` });
-            packed += "\n\n" + (await this.readContext(paths));
-          }
-          // Stream Claude's full response live — keep bubble alive for finalization below
-          const claudeText = await this.callClaudeWithRotation(packed, { suppressStreamEnd: true });
-
-          // Ask Ollama only whether a patch is needed; it never needs to summarize
-          const followUp = await this.askOllama(
-            "Claude's full response was shown to the user. " +
-            "If it contains code that should be written to files, emit apply_patch. " +
-            'Otherwise emit exactly: {"step_type":"answer","text":""}',
-            claudeText.slice(0, 6000)
-          );
-
-          if (followUp.step_type === "apply_patch") {
-            // Finalize the streaming bubble, then fall through to apply_patch handling
-            this.post({ type: "assistant", text: claudeText });
-            step = followUp;
-            continue;
-          }
-
-          // Claude's response IS the final answer — no Ollama summary needed
+          this.rememberClaudeReply(claudeText);
           this.post({ type: "assistant", text: claudeText });
           return;
         }
@@ -895,13 +1190,9 @@ export class AgentController {
           }));
           this.post({ type: "patchPreview", notes: patchStep.notes, diffs });
 
-          // Decision is made in the in-chat patch card. A *non-modal* toast
-          // mirrors it so the choice is still reachable when the chat panel is
-          // hidden — a modal here would block the webview and make the card's
-          // own Apply/Cancel buttons unclickable.
           const choice = await new Promise<"Apply" | "Cancel">((resolve) => {
             const settle = (c: "Apply" | "Cancel") => {
-              if (!this._patchWaiter) return; // already decided elsewhere
+              if (!this._patchWaiter) return;
               this._patchWaiter = undefined;
               resolve(c);
             };
@@ -930,15 +1221,69 @@ export class AgentController {
           }
           return;
         }
+
+        this.post({ type: "status", text: `Unknown step — asking agent to recover…` });
+        step = await this.askOllama(
+          "Previous step was invalid. Emit a valid JSON step (prefer direct_answer).",
+          undefined,
+          askOpts
+        );
       }
 
-      this.post({ type: "assistant", text: "Agent loop limit reached without a final answer." });
+      // Loop exhausted without Claude — force a useful handoff
+      this.post({ type: "status", text: "Agent loop limit — sending best files to Claude…" });
+      const fallbackPaths = this.enrichClaudePaths([], userText, keywords);
+      let packed =
+        `[VS Code workspace]\n${this.workspaceLabel()}\n\n` +
+        `Local agent reached step limit. Please complete the user request.\n\n` +
+        `User request:\n${userText}`;
+      if (fallbackPaths.length) packed += "\n\n" + (await this.readContext(fallbackPaths));
+      const claudeText = await this.callClaudeWithRotation(packed, { suppressStreamEnd: true });
+      this.rememberClaudeReply(claudeText);
+      this.post({ type: "assistant", text: claudeText });
     } catch (e) {
+      if (this._stopRequested || (e instanceof Error && (e.name === "AbortError" || e.message === "Stopped by user"))) {
+        this.post({ type: "status", text: "Stopped by user." });
+        return;
+      }
       const msg = e instanceof Error ? e.message : String(e);
+      this.post({ type: "streamEnd" });
       this.post({ type: "assistant", text: `Error: ${msg}` });
     } finally {
       this._stopRequested = false;
     }
+  }
+
+  /** Merge model-picked paths with mentions, Claude asks, and keyword gather. */
+  private enrichClaudePaths(
+    rawPaths: string[],
+    userText: string,
+    keywords: string[]
+  ): string[] {
+    const out: string[] = [];
+    const add = (rel: string | null | undefined) => {
+      if (!rel) return;
+      const n = rel.replace(/\\/g, "/");
+      try {
+        const full = this.safePath(n);
+        if (!fs.existsSync(full) || !fs.statSync(full).isFile()) return;
+      } catch {
+        return;
+      }
+      if (!out.map((p) => p.toLowerCase()).includes(n.toLowerCase())) out.push(n);
+    };
+
+    for (const p of rawPaths) add(this.resolveWorkspaceFile(p) || p);
+    for (const m of extractMentionedPaths(userText)) add(this.resolveWorkspaceFile(m));
+    for (const p of this.pathsFromRecentClaudeAsks()) add(p);
+
+    if (out.length < 2) {
+      for (const p of this.gatherLikelySourceFiles(10, keywords)) add(p);
+    }
+
+    return out
+      .filter((p) => !/\/__init__\.py$/i.test(p) || out.length <= 3)
+      .slice(0, 14);
   }
 
   /** Apply a code block from Claude's response to the currently open file. */
@@ -1198,6 +1543,22 @@ function isSessionExpiredText(text: string): boolean {
     t.includes("session expired") ||
     t.includes("re-initializing claude") ||
     t.includes("chat input not found")
+  );
+}
+
+/** Short greetings / chitchat — must not trigger file reads or Claude. */
+function isTrivialChat(text: string): boolean {
+  const t = text.trim().toLowerCase();
+  if (t.length > 40) return false;
+  return /^(hi|hey|hello|hola|yo|sup|hiya|thanks|thank you|thx|ty|ok|okay|cool|nice|great|cheers|bye|good morning|good evening|good night)[\s!.?]*$/i.test(
+    t
+  );
+}
+
+/** Edit-style asks still need the Ollama router (for apply_patch). */
+function wantsLocalEdits(text: string): boolean {
+  return /\b(fix|implement|patch|refactor|edit|modify|rewrite|apply|create file|update file|write tests|add tests|change the code|delete|rename)\b/i.test(
+    text
   );
 }
 

@@ -49,7 +49,8 @@ export async function claudeCompletion(
  */
 export async function* claudeStream(
   prompt: string,
-  profileId: string
+  profileId: string,
+  opts?: { signal?: AbortSignal }
 ): AsyncGenerator<string, void, unknown> {
   const { baseUrl } = getClaudeConfig();
   const url = `${baseUrl.replace(/\/$/, "")}/v1/chat/completions`;
@@ -65,7 +66,7 @@ export async function* claudeStream(
       model: "claude-3-sonnet",
       stream: true,
     }),
-    signal: AbortSignal.timeout(120000),
+    signal: opts?.signal ?? AbortSignal.timeout(120000),
   });
 
   if (!res.ok) {
