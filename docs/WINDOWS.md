@@ -2,7 +2,7 @@
 
 ## First-time install
 
-Double-click **`Setup.bat`** at the repo root (creates `venv311`, installs deps + Chromium, pulls `qwen2.5-coder:7b`, builds/installs the extension VSIX when Node is available).
+Double-click **`Setup.bat`** at the repo root (creates `venv311`, installs deps + Chromium, pulls `qwen2.5-coder:3b`, builds/installs the extension VSIX when Node is available).
 
 Then: `.\scripts\start_stack.ps1` → log in in Playwright → open Claude Bridge chat.
 

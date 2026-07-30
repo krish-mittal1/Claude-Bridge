@@ -105,7 +105,7 @@ export async function runOneClickSetup(): Promise<void> {
   }
 
   vscode.window.showInformationMessage(
-    "Running one-click setup in the terminal. Pulling qwen2.5-coder:7b may take several minutes."
+    "Running one-click setup in the terminal. Pulling qwen2.5-coder:3b may take a few minutes."
   );
 }
 

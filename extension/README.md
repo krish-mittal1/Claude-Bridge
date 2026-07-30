@@ -12,7 +12,7 @@ Manual:
    `..\venv311\Scripts\python.exe ..\app.py`  
    Health: `http://127.0.0.1:8010/health`
 2. [Ollama](https://ollama.com) running locally with a model:  
-   `ollama pull qwen2.5-coder:7b`
+   `ollama pull qwen2.5-coder:3b`
 3. This folder compiled: `npm install && npm run compile`
 
 ## Run (Extension Development Host)
@@ -49,7 +49,8 @@ On activate, proxy auto-starts if down (`claudeBridge.autoStartProxy` + set `cla
 | Setting | Default |
 |---------|---------|
 | `ollamaUrl` | `http://127.0.0.1:11434` |
-| `ollamaModel` | `qwen2.5-coder:7b` |
+| `ollamaModel` | `qwen2.5-coder:3b` |
+| `fastClaudeRoute` | `true` (skip Ollama for normal Q&A) |
 | `claudeProxyUrl` | `http://127.0.0.1:8010` |
 | `claudeProfiles` | `["default"]` — rotated on HTTP 429 |
 | `activeClaudeProfile` | `default` — used first; also switch in chat header |

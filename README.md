@@ -1,6 +1,6 @@
 # Claude Free Proxy + VS Code Bridge
 
-Local FastAPI proxy that drives free Claude.ai via Playwright, plus a VS Code extension that uses **Ollama** (`qwen2.5-coder:7b` by default) as the intermediate agent and Claude for hard coding (with multi-account cookie profiles).
+Local FastAPI proxy that drives free Claude.ai via Playwright, plus a VS Code extension that uses **Ollama** (`qwen2.5-coder:3b` by default) as a tiny router and Claude for almost all coding work (with multi-account cookie profiles).
 
 ## One-click setup (Windows)
 
@@ -37,7 +37,7 @@ python -m pytest tests/ -v
 Ollama (default agent model):
 
 ```powershell
-ollama pull qwen2.5-coder:7b
+ollama pull qwen2.5-coder:3b
 ollama serve
 ```
 

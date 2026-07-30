@@ -24,7 +24,7 @@ export class ChatHost {
     this.controller = new AgentController((msg) => this.onUiMessage(msg));
 
     const cfg = vscode.workspace.getConfiguration("claudeBridge");
-    const model = cfg.get<string>("ollamaModel", "qwen2.5-coder:7b");
+    const model = cfg.get<string>("ollamaModel", "qwen2.5-coder:3b");
     const profiles = await this.resolveProfiles();
     const activeProfile = cfg.get<string>("activeClaudeProfile", profiles[0] || "default");
     const health = await checkHealth();
@@ -71,6 +71,12 @@ export class ChatHost {
         }
       } else if (msg?.type === "stopAgent") {
         this.controller.stop();
+        this.webview.postMessage({
+          type: "status",
+          text: "Stop requested — will halt after current step.",
+        });
+        // Unlock the UI immediately; the loop exits on the next await checkpoint.
+        this.webview.postMessage({ type: "done" });
       } else if (msg?.type === "switchProfile") {
         const id = String(msg.profileId || "").trim();
         if (id) {
@@ -114,6 +120,7 @@ export class ChatHost {
           type: "init",
           history: loadHistory(this.context),
           model: getOllamaConfig().model,
+          version: this.context.extension.packageJSON.version,
           profiles,
           activeProfile,
           health,
@@ -285,7 +292,7 @@ export async function runOnboarding(context: vscode.ExtensionContext): Promise<v
   if (done) return;
 
   const pick = await vscode.window.showInformationMessage(
-    "Claude Bridge: need Ollama (qwen2.5-coder:7b) + the Claude proxy. First-time install? Run Setup.bat in the Proxy bridge folder.",
+    "Claude Bridge: need Ollama (qwen2.5-coder:3b recommended) + the Claude proxy. First-time install? Run Setup.bat in the Proxy bridge folder.",
     "Start proxy terminal",
     "Open chat",
     "Later"

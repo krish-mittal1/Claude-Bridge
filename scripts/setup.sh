@@ -13,7 +13,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
-MODEL="qwen2.5-coder:7b"
+MODEL="qwen2.5-coder:3b"
 SKIP_OLLAMA=0
 SKIP_EXTENSION=0
 START=0

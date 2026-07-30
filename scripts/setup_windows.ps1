@@ -13,13 +13,13 @@
   Launch the Claude proxy when setup succeeds.
 
 .PARAMETER Model
-  Ollama model to pull (default: qwen2.5-coder:7b).
+  Ollama model to pull (default: qwen2.5-coder:3b).
 #>
 param(
     [switch]$SkipOllama,
     [switch]$SkipExtension,
     [switch]$Start,
-    [string]$Model = "qwen2.5-coder:7b"
+    [string]$Model = "qwen2.5-coder:3b"
 )
 
 $ErrorActionPreference = "Stop"
