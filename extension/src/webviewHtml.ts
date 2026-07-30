@@ -282,6 +282,7 @@ export function getWebviewHtml(): string {
       border-radius: 3px;
       padding: 1px 5px;
       color: #f9e2af;
+      word-break: break-word;
     }
     .md pre {
       position: relative;
@@ -290,17 +291,18 @@ export function getWebviewHtml(): string {
       border-radius: var(--radius);
       margin: 10px 0;
       overflow: hidden;
+      max-width: 100%;
     }
     .md pre .lang-label {
-      position: absolute;
-      top: 6px;
-      left: 10px;
+      display: block;
+      padding: 4px 10px;
       font-size: 10px;
       font-family: var(--font-mono);
       color: var(--fg-dim);
       text-transform: uppercase;
       letter-spacing: 0.05em;
-      pointer-events: none;
+      border-bottom: 1px solid var(--border);
+      background: rgba(127,127,127,0.08);
     }
     .md pre .copy-btn {
       position: absolute;
@@ -315,6 +317,7 @@ export function getWebviewHtml(): string {
       cursor: pointer;
       opacity: 0;
       transition: opacity 0.15s;
+      z-index: 1;
     }
     .md pre:hover .copy-btn { opacity: 1; }
     .md pre .copy-btn:hover { background: var(--accent); color: var(--btn-fg); }
@@ -331,6 +334,7 @@ export function getWebviewHtml(): string {
       cursor: pointer;
       opacity: 0;
       transition: opacity 0.15s;
+      z-index: 1;
     }
     .md pre:hover .apply-btn { opacity: 1; }
     .md pre .apply-btn:hover { background: #a6e3a1; color: #1e1e2e; }
@@ -344,15 +348,17 @@ export function getWebviewHtml(): string {
     }
     .md pre code {
       display: block;
-      padding: 28px 12px 12px;
+      padding: 10px 12px 12px;
       overflow-x: auto;
       background: none;
       border: none;
       border-radius: 0;
       color: var(--fg);
-      font-size: 0.87em;
-      line-height: 1.5;
-      white-space: pre;
+      font-size: 0.8em;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+      tab-size: 2;
     }
 
     /* ── Typing indicator ────────────────────────────────────────── */
@@ -520,15 +526,13 @@ export function getWebviewHtml(): string {
       background: transparent;
       color: var(--stop-bg);
       border: 1px solid var(--stop-bg);
-      opacity: 0;
-      pointer-events: none;
+      opacity: 0.45;
       transition: opacity 0.15s, background 0.15s;
     }
     #stop-btn.active {
       opacity: 1;
-      pointer-events: auto;
     }
-    #stop-btn:hover { background: var(--stop-bg); color: #1e1e2e; }
+    #stop-btn:hover { background: var(--stop-bg); color: #1e1e2e; opacity: 1; }
 
     #hint {
       font-size: 10px;
@@ -541,8 +545,9 @@ export function getWebviewHtml(): string {
   <div id="root">
     <div id="header">
       <div class="logo"></div>
-      <span class="title">Claude Bridge</span>
-      <span class="model-badge" id="model-badge">qwen2.5-coder:7b</span>
+      <span class="title" id="ext-title">Claude Bridge</span>
+      <span class="model-badge" id="model-badge">qwen2.5-coder:3b</span>
+      <span class="health-pill" id="ext-version" title="Extension version" style="opacity:0.85">?</span>
       <select id="profile-select" title="Claude account profile"></select>
       <span class="health-pill bad" id="health-proxy" title="Claude proxy">proxy</span>
       <span class="health-pill bad" id="health-ollama" title="Ollama">ollama</span>
@@ -590,6 +595,7 @@ export function getWebviewHtml(): string {
     const typingEl      = document.getElementById('typing');
     const typingLabel   = document.getElementById('typing-label');
     const modelBadge    = document.getElementById('model-badge');
+    const extVersionEl  = document.getElementById('ext-version');
     const profileSelect = document.getElementById('profile-select');
     const healthProxy   = document.getElementById('health-proxy');
     const healthOllama  = document.getElementById('health-ollama');
@@ -828,78 +834,86 @@ export function getWebviewHtml(): string {
     }
 
     function renderMarkdown(raw) {
-      // Protect code blocks first
-      const codeBlocks = [];
-      let s = raw.replace(/\`\`\`(\\w*)?\\n?([\\s\\S]*?)\`\`\`/g, (_, lang, code) => {
-        const idx = codeBlocks.length;
-        codeBlocks.push({ lang: (lang || '').trim(), code: code.replace(/\\n$/, '') });
-        return '\\x00CODE' + idx + '\\x00';
+      const fences = [];
+      const stashFence = (lang, code) => {
+        const idx = fences.length;
+        fences.push({ lang: (lang || '').trim(), code: String(code || '').replace(/\\n$/, '') });
+        return '\\x00FENCE' + idx + '\\x00';
+      };
+
+      let s = String(raw || '').replace(/\\r\\n/g, '\\n');
+
+      // 1) Complete fenced code blocks
+      s = s.replace(/\`\`\`([\\w+-]*)\\n?([\\s\\S]*?)\`\`\`/g, (_, lang, code) => stashFence(lang, code));
+      // 2) Unclosed fence at end (streaming) — keep as code so underscores don't italicize
+      s = s.replace(/\`\`\`([\\w+-]*)\\n?([\\s\\S]*)$/g, (_, lang, code) => stashFence(lang, code));
+
+      // 3) Inline code before emphasis
+      const inlines = [];
+      s = s.replace(/\`([^\\x60\\n]+)\`/g, (_, code) => {
+        const idx = inlines.length;
+        inlines.push(code);
+        return '\\x00INL' + idx + '\\x00';
       });
 
-      // Escape HTML (outside code blocks)
-      s = s.replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+      // 4) Escape HTML (outside code)
+      s = esc(s);
 
-      // Headings
+      // Headings / hr / quotes
       s = s.replace(/^### (.+)$/gm, '<h3>$1</h3>');
       s = s.replace(/^## (.+)$/gm,  '<h2>$1</h2>');
       s = s.replace(/^# (.+)$/gm,   '<h1>$1</h1>');
-
-      // Horizontal rule
       s = s.replace(/^---+$/gm, '<hr>');
-
-      // Blockquote
       s = s.replace(/^&gt; (.+)$/gm, '<blockquote>$1</blockquote>');
 
-      // Bold / italic
+      // Bold / italic — asterisks only (underscore italics break Python names like user_id)
       s = s.replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>');
-      s = s.replace(/\\*([^*]+)\\*/g, '<em>$1</em>');
-      s = s.replace(/__([^_]+)__/g,   '<strong>$1</strong>');
-      s = s.replace(/_([^_]+)_/g,     '<em>$1</em>');
-
-      // Inline code
-      s = s.replace(/\`([^\`]+)\`/g, '<code>$1</code>');
+      s = s.replace(/(^|[^*])\\*([^*\\n]+)\\*(?!\\*)/g, '$1<em>$2</em>');
 
       // Links
       s = s.replace(/\\[([^\\]]+)\\]\\(([^)]+)\\)/g, '<a href="$2" target="_blank">$1</a>');
 
-      // Unordered lists
-      s = s.replace(/(?:^[\\-\\*] .+$\\n?)+/gm, match => {
+      // Lists
+      s = s.replace(/(?:^[\\-\\*] .+\\n?)+/gm, match => {
         const items = match.trim().split('\\n').map(l => '<li>' + l.replace(/^[\\-\\*] /, '') + '</li>').join('');
         return '<ul>' + items + '</ul>';
       });
-
-      // Ordered lists
-      s = s.replace(/(?:^\\d+\\. .+$\\n?)+/gm, match => {
+      s = s.replace(/(?:^\\d+\\. .+\\n?)+/gm, match => {
         const items = match.trim().split('\\n').map(l => '<li>' + l.replace(/^\\d+\\. /, '') + '</li>').join('');
         return '<ol>' + items + '</ol>';
       });
 
-      // Paragraphs — double newlines become paragraph breaks
+      // Paragraphs
       s = s.replace(/\\n{2,}/g, '</p><p>');
       s = '<p>' + s + '</p>';
-
-      // Single newlines inside paragraphs → <br>
       s = s.replace(/([^>])\\n([^<])/g, '$1<br>$2');
 
-      // Restore code blocks
-      s = s.replace(/\\x00CODE(\\d+)\\x00/g, (_, idx) => {
-        const { lang, code } = codeBlocks[Number(idx)];
+      // Restore inline code
+      s = s.replace(/\\x00INL(\\d+)\\x00/g, (_, idx) => '<code>' + esc(inlines[Number(idx)]) + '</code>');
+
+      // Restore fences
+      s = s.replace(/\\x00FENCE(\\d+)\\x00/g, (_, idx) => {
+        const { lang, code } = fences[Number(idx)];
+        const label = lang || 'code';
         return (
-          '<pre>' +
-          '<span class="lang-label">' + esc(lang) + '</span>' +
+          '</p><pre>' +
+          '<span class="lang-label">' + esc(label) + '</span>' +
           '<button class="apply-btn" onclick="applyCode(this)">Apply</button>' +
           '<button class="copy-btn" onclick="copyCode(this)">Copy</button>' +
           '<code>' + esc(code) + '</code>' +
-          '</pre>'
+          '</pre><p>'
         );
       });
 
+      // Clean empty paragraphs left around fences
+      s = s.replace(/<p>\\s*<\\/p>/g, '');
       return s;
     }
 
     function copyCode(btn) {
-      const code = btn.nextElementSibling.textContent || '';
-      navigator.clipboard.writeText(code).then(() => {
+      const code = btn.parentElement.querySelector('code');
+      const text = code ? code.textContent || '' : '';
+      navigator.clipboard.writeText(text).then(() => {
         const orig = btn.textContent;
         btn.textContent = 'Copied!';
         setTimeout(() => { btn.textContent = orig; }, 1500);
@@ -1071,6 +1085,7 @@ export function getWebviewHtml(): string {
       const m = e.data;
       if (m.type === 'init') {
         if (m.model) modelBadge.textContent = m.model;
+        if (m.version && extVersionEl) extVersionEl.textContent = 'v' + m.version;
         fillProfiles(m.profiles, m.activeProfile);
         setHealth(m.health);
         fillQuickActions(m.quickActions);
@@ -1120,12 +1135,11 @@ export function getWebviewHtml(): string {
         return;
       }
       if (m.type === 'streamEnd') {
-        // Claude preview finished — remove cursor, reset so next Ollama answer is a fresh bubble.
+        // Keep streamEl so a following assistant message can finalise that bubble in place.
+        // Clearing it caused a second bubble / stuck Agent thinking indicator.
         if (streamCursor) { streamCursor.remove(); streamCursor = null; }
-        streamEl = null;
-        streamText = '';
         typingEl.classList.remove('streaming');
-        typingLabel.textContent = 'Agent thinking…';
+        if (busy) typingLabel.textContent = 'Finishing…';
         return;
       }
       if (m.type === 'streamChunk') {

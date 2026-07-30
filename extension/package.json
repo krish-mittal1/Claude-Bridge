@@ -2,7 +2,7 @@
   "name": "claude-bridge-agent",
   "displayName": "Claude Bridge Agent",
   "description": "Free Claude.ai coding assistant: Ollama orchestrates steps, Claude handles the hard coding — via a local browser proxy. No API key needed.",
-  "version": "0.1.5",
+  "version": "0.1.13",
   "publisher": "claude-bridge-dev",
   "repository": {
     "type": "git",
@@ -82,8 +82,13 @@
         },
         "claudeBridge.ollamaModel": {
           "type": "string",
-          "default": "qwen2.5-coder:7b",
-          "description": "Default Ollama model (qwen2.5-coder:7b recommended for JSON agent steps)"
+          "default": "qwen2.5-coder:3b",
+          "description": "Ollama model used as the local planning agent (picks files, explores, then hands hard work to Claude)"
+        },
+        "claudeBridge.fastClaudeRoute": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, skip Ollama for simple Q&A. Leave false so the local model thinks first and picks files (slower, smarter)."
         },
         "claudeBridge.claudeProxyUrl": {
           "type": "string",

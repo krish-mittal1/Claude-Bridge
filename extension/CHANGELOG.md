@@ -1,5 +1,49 @@
 # Changelog
 
+## [0.1.13] - 2026-07
+### Changed
+- Local Ollama is a real planning agent: multi-step explore (list/search/read) with coding-agent knowledge, then Claude
+- Hard asks get project tree + candidate files + “files Claude asked for” before deciding
+- Richer system/planning prompts; longer think budget on deep turns
+
+## [0.1.12] - 2026-07
+### Changed
+- File/send/audit asks: Ollama thinks first (up to ~2 min) and chooses paths; also reuses files Claude previously asked for + keyword boost (e.g. websocket)
+- `fastClaudeRoute` default is now `false` so the local model decides more often
+
+### Fixed
+- Empty Claude replies no longer leave the UI stuck on "Calling Claude…"
+
+## [0.1.11] - 2026-07
+### Fixed
+- Chat markdown: code fences render as real blocks while streaming; underscore italics no longer wreck Python (`user_id`)
+- Code blocks wrap in the narrow sidebar instead of ugly clipped scroll
+
+## [0.1.10] - 2026-07
+### Fixed
+- Show extension version pill in chat header so you can confirm the loaded build
+- Windows path casing no longer blocks reading workspace files
+- Exploration status lists which source files are being sent
+
+## [0.1.9] - 2026-07
+### Fixed
+- "send all relevent files / week points" (typos) now matches exploration mode
+- Exploration asks gather real source files from disk (not README-only) and tell Claude not to suggest Claude Code
+
+## [0.1.8] - 2026-07
+### Fixed
+- Vague asks like "send all relevant files / find weak points" no longer skip straight to Claude with only README — Ollama routes first with a project tree so real source paths get attached
+
+## [0.1.7] - 2026-07
+### Fixed
+- Fast Claude route no longer attaches only `README.md` when you ask for a real file (e.g. `send main.py to claude`) — it resolves mentioned paths and sends those instead
+
+## [0.1.6] - 2026-07
+### Changed
+- Ollama is a tiny JSON router only; default model is `qwen2.5-coder:3b` (much faster on CPU)
+- `claudeBridge.fastClaudeRoute` (default on): normal Q&A skips Ollama and goes straight to Claude
+- Leaner router prompt, 6k context budget, low `num_predict` / temperature on Ollama calls
+
 ## [0.1.5] - 2026-07
 ### Added
 - `/commit` — Claude writes a conventional commit message from staged changes, with Commit now / Copy / Dismiss
